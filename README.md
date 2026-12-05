@@ -27,6 +27,8 @@ packages; it does not install or upgrade them.
 Expand **System prompt & presets** to edit instructions. **Save preset** updates
 an existing name; change the name to save a copy. Presets can also be deleted,
 and one backup of the previous version is kept.
+The built-in **Translate to English** preset translates image and video prompts
+without expanding the scene. Saved presets take precedence over the built-in list.
 
 Your model, preset selection, and options are remembered after restarting Forge.
 Your idea and generated result are not saved. **Disable thinking via chat template**

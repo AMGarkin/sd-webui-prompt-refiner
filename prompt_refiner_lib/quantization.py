@@ -218,6 +218,7 @@ _ACT_H_CACHE = {}
 _FP8_TRITON = {
     dtype: {"state": None} for dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 }
+_FP8_PREFILL_VERIFIED = {}
 _TRITON = {"state": None}  # None = not tested yet, True = verified, False = disabled
 
 try:
@@ -238,6 +239,7 @@ try:
     ]
 
     def _autotune():
+        """Create a Triton autotuner with persistent caching when supported."""
         try:  # newer Triton can remember the winner between sessions
             return triton.autotune(
                 configs=_GEMV_CONFIGS, key=["N", "K"], cache_results=True
@@ -245,11 +247,11 @@ try:
         except TypeError:
             return triton.autotune(configs=_GEMV_CONFIGS, key=["N", "K"])
 
-    @_autotune()
     @triton.jit
     def _gemv_quant_kernel(
         x_ptr, w_ptr, s_ptr, y_ptr, N, K, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr
     ):
+        """Multiply a vector by quantized weight rows and apply row scales."""
         pid = tl.program_id(0)
         offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = offs_n < N
@@ -271,6 +273,7 @@ try:
         sc = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
         tl.store(y_ptr + offs_n, (res * sc).to(y_ptr.dtype.element_ty), mask=n_mask)
 
+    _gemv_quant_autotuned = _autotune()(_gemv_quant_kernel)
     _HAVE_TRITON = True
 except Exception:
     _HAVE_TRITON = False
@@ -278,6 +281,7 @@ except Exception:
 
 
 def _act_hadamard(group_size, device, dtype):
+    """Cache an activation rotation matrix for the requested device and dtype."""
     key = (group_size, str(device), dtype)
     if key not in _ACT_H_CACHE:
         _ACT_H_CACHE[key] = _hadamard(group_size, "cpu").to(device=device, dtype=dtype)
@@ -285,17 +289,26 @@ def _act_hadamard(group_size, device, dtype):
 
 
 class QuantLinear(torch.nn.Module):
-    """y = (rotate(x) @ W_q^T) * row_scale, with W_q kept as int8 / fp8 in memory."""
+    """Keep INT8 or FP8 codes and their original scales resident."""
 
-    def __init__(self, weight, scale, group_size):
+    def __init__(self, weight, scale, group_size, *, autotune_int8=True, scale_layout="row"):
+        """Register quantized weights, scale layout, and optional activation rotation."""
         super().__init__()
         self.register_buffer("weight", weight, persistent=False)
-        self.register_buffer("scale", scale, persistent=False)  # float32, shape [out]
+        self.register_buffer("scale", scale, persistent=False)
         self.register_buffer("bias", None, persistent=False)
         self.group_size = int(group_size)
+        self.scale_layout = scale_layout
+        self.autotune_int8 = autotune_int8
+        self.fp8_prefill_used = False
+        self._fp8_unavailable = False
+        self.w8a8_prefill = False
+        self.w8a8_used = False
+        self._w8a8_unavailable = False
         self.out_features, self.in_features = weight.shape
 
     def _triton_gemv(self, x2):
+        """Compute a verified Triton projection or return None when unavailable."""
         # Verify each storage dtype separately; INT8 success says nothing about FP8.
         state = (
             _TRITON
@@ -314,9 +327,12 @@ class QuantLinear(torch.nn.Module):
                 """Launch one program per output-row tile."""
                 return (triton.cdiv(self.out_features, meta["BLOCK_N"]),)
 
-            _gemv_quant_kernel[grid](
-                x2, self.weight, self.scale, y, self.out_features, self.in_features
-            )
+            args = (x2, self.weight, self.scale, y, self.out_features, self.in_features)
+            if self.weight.dtype == torch.int8 and not self.autotune_int8:
+                # The large Qwen3.5 vocabulary projection runs before the first token.
+                _gemv_quant_kernel[grid](*args, BLOCK_N=8, BLOCK_K=512, num_warps=4)
+            else:
+                _gemv_quant_autotuned[grid](*args)
             if (
                 state["state"] is None
             ):  # one-time self-check against the plain PyTorch path
@@ -339,10 +355,115 @@ class QuantLinear(torch.nn.Module):
             return None
 
     def _torch_linear(self, x2):
-        y = torch.nn.functional.linear(x2, self.weight.to(x2.dtype))
+        """Project with PyTorch, bounding temporary weight casts on CUDA."""
+        if self.scale_layout != "row":
+            return self._non_row_linear(x2)
+        linear = torch.nn.functional.linear
+        max_cast_bytes = 128 * 1024**2
+        row_bytes = self.in_features * x2.element_size()
+        if x2.is_cuda and self.out_features * row_bytes > max_cast_bytes:
+            # A full BF16 cast of the Qwen3.5 output head needs about 2 GB.
+            rows_per_block = max(1, max_cast_bytes // row_bytes)
+            y = torch.cat(
+                [linear(x2, rows.to(x2.dtype)) for rows in self.weight.split(rows_per_block)],
+                dim=-1,
+            )
+        else:
+            y = linear(x2, self.weight.to(x2.dtype))
         return (y.float() * self.scale).to(x2.dtype)
 
+    def _non_row_linear(self, x2):
+        """Decode column or block scales per output slice and project in the compute dtype."""
+        # Use 128-row boundaries so each slice starts at a stored scale block.
+        rows_per_slice = max(128, (128 * 1024**2) // (128 * 4 * self.in_features) * 128)
+        outputs = []
+        for start in range(0, self.out_features, rows_per_slice):
+            end = min(start + rows_per_slice, self.out_features)
+            weight = self.weight[start:end].float()
+            scale = self.scale
+            if self.scale_layout == "block":
+                scale = scale[start // 128 : (end + 127) // 128]
+                scale = _expand_block_scale(scale, *weight.shape)
+            weight.mul_(scale)
+            outputs.append(torch.nn.functional.linear(x2, weight.to(x2.dtype)))
+        return torch.cat(outputs, dim=-1)
+
+    def _fp8_linear(self, x2):
+        """Try native FP8 prefill and verify its output against the compute-dtype path."""
+        if (
+            self._fp8_unavailable
+            or not x2.is_cuda
+            or x2.dtype not in (torch.float16, torch.bfloat16)
+            or self.weight.dtype not in _FP8_TRITON
+            or x2.shape[0] < 16
+            or self.in_features % 16
+            or self.out_features % 16
+            or not hasattr(torch, "_scaled_mm")
+        ):
+            return None
+        if torch.version.cuda and torch.cuda.get_device_capability(x2.device) < (8, 9):
+            return None
+        key = (x2.device, self.weight.dtype, x2.dtype)
+        verified = _FP8_PREFILL_VERIFIED.get(key)
+        if verified is False:
+            return None
+
+        x = x2.float()
+        limit = torch.finfo(torch.float8_e4m3fn).max
+        scale = x.abs().amax().clamp_min_(1e-8).div_(limit)
+        codes = x.div_(scale).clamp_(-limit, limit).to(torch.float8_e4m3fn).contiguous()
+        try:
+            y = torch._scaled_mm(
+                codes, self.weight.t(), scale_a=scale, scale_b=torch.ones_like(scale),
+                out_dtype=torch.float32,
+            )
+        except torch.OutOfMemoryError:
+            raise
+        except (RuntimeError, NotImplementedError, TypeError):
+            self._fp8_unavailable = True
+            return None
+        if not isinstance(y, torch.Tensor):
+            self._fp8_unavailable = True
+            return None
+        y = y.mul_(self.scale).to(x2.dtype)
+        if verified is None:
+            expected = self._torch_linear(x2).float()
+            error = (y.float() - expected).norm() / expected.norm().clamp_min(1e-9)
+            verified = _FP8_PREFILL_VERIFIED[key] = error.item() < 0.06
+            if not verified:
+                return expected.to(x2.dtype)
+        self.fp8_prefill_used = True
+        return y
+
+    def _w8a8_linear(self, x2):
+        """Quantize prompt activations per token and try an INT8 matrix multiply."""
+        if (
+            self._w8a8_unavailable
+            or not x2.is_cuda
+            or x2.dtype not in (torch.float16, torch.bfloat16)
+            or self.weight.dtype != torch.int8
+            or x2.shape[0] <= 16
+            or self.in_features % 8
+            or self.out_features % 8
+            or not hasattr(torch, "_int_mm")
+        ):
+            return None
+
+        x = x2.float()
+        scale = x.abs().amax(dim=1, keepdim=True).clamp_min_(1e-8).div_(127)
+        codes = x.div_(scale).round_().clamp_(-127, 127).to(torch.int8)
+        try:
+            accum = torch._int_mm(codes, self.weight.t())
+        except torch.OutOfMemoryError:
+            raise
+        except (RuntimeError, NotImplementedError):
+            self._w8a8_unavailable = True
+            return None
+        self.w8a8_used = True
+        return accum.float().mul_(scale).mul_(self.scale).to(x2.dtype)
+
     def forward(self, x):
+        """Rotate inputs and select a projection for prompt or single-token work."""
         lead = x.shape[:-1]
         x2 = x.reshape(-1, self.in_features)
         if self.group_size:
@@ -351,7 +472,14 @@ class QuantLinear(torch.nn.Module):
             x2 = torch.matmul(x2.reshape(-1, self.in_features // g, g), h).reshape(
                 -1, self.in_features
             )
-        y = self._triton_gemv(x2) if x2.shape[0] == 1 else None
+        y = None
+        if self.scale_layout == "row":
+            if x2.shape[0] == 1:
+                y = self._triton_gemv(x2)
+            else:
+                y = self._fp8_linear(x2)
+                if y is None and self.w8a8_prefill:
+                    y = self._w8a8_linear(x2)
         if y is None:
             y = self._torch_linear(x2)
         if self.bias is not None:
@@ -360,7 +488,7 @@ class QuantLinear(torch.nn.Module):
 
 
 def _load_quantized(f, keyset, key):
-    """Return a validated packed module or one-byte row-scaled tuple; otherwise use dense loading."""
+    """Preserve validated packed weights or return storage for a row-scaled linear."""
     info = _read_comfy_quant(f, keyset, key[: -len(".weight")])
     if info and info["format"] in ("asym_w4a8_int8", "w6a8_int8"):
         return W4A8Linear.from_checkpoint(f, keyset, key)
@@ -375,15 +503,15 @@ def _load_quantized(f, keyset, key):
         return None
     scale, block = _scale(f, keyset, key, w)
     group = _rotation(info, w.shape[1])
+    if block:
+        return QuantLinear(w.contiguous(), scale, group, scale_layout="block")
     if (
         scale is not None
         and scale.ndim == 2
         and scale.shape[0] == 1
         and scale.shape[1] > 1
     ):
-        return None  # Explicit column scales must not become row scales on square matrices.
-    if block or (scale is not None and scale.numel() not in (1, w.shape[0])):
-        return None
+        return QuantLinear(w.contiguous(), scale, group, scale_layout="column")
     if scale is None:
         scale = torch.ones(w.shape[0], dtype=torch.float32)
     else:
@@ -402,6 +530,7 @@ class W4A8Linear(torch.nn.Module):
     def __init__(
         self, weight, relative, channel, codebook, correction, group_size, rotation
     ):
+        """Register packed weights and validate their grouped quantization layout."""
         super().__init__()
         for name, tensor in (
             ("weight", weight),
@@ -429,6 +558,7 @@ class W4A8Linear(torch.nn.Module):
         rotation = int(info.get("convrot_groupsize", 256))
 
         def read(suffix, required=False):
+            """Read a companion weight tensor, raising if required and missing."""
             name = key + suffix
             if name in keys:
                 return f.get_tensor(name)
@@ -495,6 +625,7 @@ class W4A8Linear(torch.nn.Module):
         return AsymW4A8Int8Layout.dequantize(self.weight, self.params(dtype))
 
     def forward(self, x):
+        """Project with Comfy-Kitchen or fall back to per-layer dense decoding."""
         from comfy_kitchen.tensor import QuantizedTensor
 
         if not self._fallback:
@@ -541,6 +672,7 @@ class PackedLinear(torch.nn.Module):
     def __init__(
         self, weight, scale, scale2, kind, shape, rotation=0, input_scale=None
     ):
+        """Register packed INT4 or NVFP4 buffers and validate layout parameters."""
         super().__init__()
         self.kind, self.rotation = kind, rotation
         self.out_features, self.in_features = shape
@@ -557,6 +689,7 @@ class PackedLinear(torch.nn.Module):
 
     @classmethod
     def from_checkpoint(cls, f, keys, key):
+        """Load and validate packed INT4 ConvRot or NVFP4 checkpoint tensors."""
         info = _read_comfy_quant(f, keys, key[: -len(".weight")])
         kind = info["format"]
         shape = packed_shape(f, keys, key, info)
@@ -567,6 +700,7 @@ class PackedLinear(torch.nn.Module):
             raise ValueError(f"Invalid {kind} byte storage: {key}")
 
         def required(suffix):
+            """Read a required companion tensor or report its missing key."""
             name = key + suffix
             if name not in keys:
                 raise ValueError(f"Missing {kind} tensor: {name}")
@@ -640,6 +774,7 @@ class PackedLinear(torch.nn.Module):
         )
 
     def params(self, dtype):
+        """Build the selected quantization layout parameters from current buffers."""
         from comfy_kitchen.tensor import (
             TensorCoreConvRotW4A4Layout,
             TensorCoreNVFP4Layout,
@@ -662,6 +797,7 @@ class PackedLinear(torch.nn.Module):
         )
 
     def dense(self, dtype):
+        """Decode packed weights and trim padding to the original matrix shape."""
         from comfy_kitchen.tensor import (
             TensorCoreConvRotW4A4Layout,
             TensorCoreNVFP4Layout,
@@ -677,6 +813,7 @@ class PackedLinear(torch.nn.Module):
         ]
 
     def forward(self, x):
+        """Use eligible native kernels or decode the active layer for PyTorch."""
         from comfy_kitchen.tensor import QuantizedTensor, TensorCoreNVFP4Layout
 
         eligible = x.is_cuda and x.dtype in (torch.float16, torch.bfloat16)
@@ -717,6 +854,7 @@ class GGUFLinear(torch.nn.Module):
     """Decode the active packed GGUF layer, optionally permuting hybrid input activations."""
 
     def __init__(self, weight, input_permutation=None):
+        """Store packed GGUF weights and an optional input permutation."""
         super().__init__()
         self.weight = weight
         self.register_buffer("input_permutation", input_permutation, persistent=False)
@@ -724,6 +862,7 @@ class GGUFLinear(torch.nn.Module):
         self.register_buffer("bias", None, persistent=False)
 
     def forward(self, x):
+        """Permute inputs if needed and project with decoded GGUF weights."""
         from backend.operations_gguf import dequantize_tensor
 
         if self.input_permutation is not None:

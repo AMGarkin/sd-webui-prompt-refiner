@@ -285,16 +285,24 @@ An explicit tokenizer override must still match the actual encoder.
 - Per-layer `.comfy_quant` metadata and header `_quantization_metadata` are read.
   Malformed metadata, missing INT8 scales, and unsupported layouts are rejected.
 
-With **Keep supported quantized weights compressed** enabled, row/tensor-scaled INT8 and FP8 linear
-weights remain one byte per value. ConvRot rotates activations instead of expanding
-weights. A self-checked Triton kernel accelerates eligible INT8 and row/tensor-scaled FP8 single-token
+With **Keep supported quantized weights compressed** enabled, INT8 and FP8 linear
+weights and their original scale layouts stay packed. ConvRot rotates activations
+instead of expanding weights. A self-checked Triton kernel accelerates eligible INT8 and row/tensor-scaled FP8 single-token
 steps; PyTorch is the fallback. W4A8 keeps its original packed representation and
 uses Comfy-Kitchen's backend, with a dense per-layer fallback if no kernel applies.
 The status reports compressed layer counts, W4A8/GGUF counts, and INT8 conversion
 counts. GEMV verification is separate for INT8, FP8 E4M3, and FP8 E5M2;
-status reports only storage types present in the current model. This fused
-single-token kernel reads compressed weights directly and does not use FP8
-Tensor Core matrix multiplication. Prefill and unsupported devices use PyTorch.
+status reports only storage types that can use that kernel. During prompt
+processing, eligible row/tensor-scaled FP8 layers automatically try native FP8
+matrix multiplication on supported GPUs. The first use is checked against the
+regular compute dtype; unsupported kernels and shapes use that regular path.
+Check **FP8 prefill** in Model details for the number of layers that used it.
+**Use INT8 arithmetic for prompt processing
+(experimental)** is off by default. It quantizes the input of eligible INT8
+linear layers per token and uses an INT8 matrix multiplication on supported GPUs.
+Short prompts and unavailable kernels use the regular compute dtype. The option
+can change generated text and does not change how weights are stored. Check
+**W8A8 prefill** in Model details to see how many layers used it in the current run.
 W4A8/W6A8 and INT4 ConvRot use Comfy-Kitchen's selected backend. NVFP4 uses
 native FP4 matrix multiplication only on eligible Blackwell GPUs (SM 10.0+),
 with dynamic activation scaling; on earlier CUDA GPUs, it keeps packed
@@ -303,10 +311,9 @@ This saves resident memory but does not promise native FP4 speed. GGUF uses Neo'
 per-layer decode operations. Model details separate W4A8, W6A8, INT4 ConvRot,
 NVFP4 and GGUF counts and report the packed INT4/NVFP4 execution path.
 
-Block/column-scaled FP8 or INT8 linear weights that do not fit the resident
-row-scale layout are decoded and converted to row-wise INT8 when compression is
-on. This is another lossy quantization step. Disable **Keep supported quantized weights compressed**
-to decode into the chosen compute dtype without that conversion.
+Block-scaled FP8 and column-scaled FP8/INT8 linear weights are decoded in slices
+for each projection using their original scales and the chosen compute dtype.
+Disable **Keep supported quantized weights compressed** to decode weights on load.
 **Also compress bf16 / fp16 weights to int8** additionally converts dense linear
 weights on load and only applies when **Keep supported quantized weights compressed** is enabled.
 Embeddings and normalization weights stay dense, so total memory is larger than

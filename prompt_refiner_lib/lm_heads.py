@@ -18,6 +18,7 @@ class MissingLMHeadError(ValueError):
     """An expected setup requirement, reported as UI guidance without a traceback."""
 
     def __init__(self, family):
+        """Explain how to obtain the original output head for this family."""
         message = (
             f"{family} requires its original lm_head.weight, which this encoder omits. "
             "Open the LM head section, choose the original model source, download "

@@ -99,6 +99,7 @@ def qwen35_profile(f, path, family="Auto"):
     prefix = anchors[0][: -len("layers.0.linear_attn.in_proj_qkv.weight")]
 
     def shape(name):
+        """Return the logical shape of a tensor within the detected model prefix."""
         return logical_shape(f, keys, prefix + name)
 
     vocab, hidden = shape("embed_tokens.weight")
@@ -634,6 +635,7 @@ def build_model(
                 nvfp4_count
             module_name = target[: -len(".weight")]
             module = model.get_submodule(module_name)
+            autotune_int8 = not (qwen35 and module_name == "lm_head")
             shape = logical_shape(source, source_keys, key)
             if tuple(module.weight.shape) != shape:
                 raise ValueError(
@@ -649,7 +651,9 @@ def build_model(
                         return
                     if compress:
                         quant = _requantize_rows(source.get_tensor(key), work_device)
-                        replacements[module_name] = QuantLinear(*quant)
+                        replacements[module_name] = QuantLinear(
+                            *quant, autotune_int8=autotune_int8
+                        )
                         requant_count += 1
                         return
                 else:
@@ -667,22 +671,18 @@ def build_model(
                             else:
                                 int4_count += 1
                         return
-                    if quant is None:
-                        small = source.get_slice(key).get_dtype() in (
-                            "F8_E4M3",
-                            "F8_E5M2",
-                            "I8",
+                    if quant is None and compress:
+                        quant = _requantize_rows(
+                            _dequantize(
+                                source, source_keys, key, torch.float32, work_device
+                            ),
+                            work_device,
                         )
-                        if small or compress:
-                            quant = _requantize_rows(
-                                _dequantize(
-                                    source, source_keys, key, torch.float32, work_device
-                                ),
-                                work_device,
-                            )
-                            requant_count += 1
+                        requant_count += 1
                     if quant is not None:
-                        replacements[module_name] = QuantLinear(*quant)
+                        replacements[module_name] = QuantLinear(
+                            *quant, autotune_int8=autotune_int8
+                        )
                         return
             # Preserve FP32 norm parameters, whose forward path casts its result.
             # Embeddings and convolutions must use the selected activation dtype;
@@ -783,12 +783,28 @@ def build_model(
         nvfp4_count,
     )
     model._pr_profile = p
+    linear_dtypes = [
+        layer.weight.dtype for layer in replacements.values() if isinstance(layer, QuantLinear)
+    ]
+    int8_count = linear_dtypes.count(torch.int8)
+    quant_counts = (
+        (int8_count - requant_count, "INT8"),
+        (requant_count, "converted to INT8"),
+        (len(linear_dtypes) - int8_count, "FP8"),
+        (w4_count, "W4A8"),
+        (w6_count, "W6A8"),
+        (int4_count, "INT4 ConvRot"),
+        (nvfp4_count, "NVFP4"),
+        (gguf_count, "GGUF"),
+    )
+    quant_summary = ", ".join(f"{count} {kind}" for count, kind in quant_counts if count)
     info = (
         f"{p['family']}, {p['num_hidden_layers']} layers, hidden {p['hidden_size']}, "
-        f"RoPE {theta:g}; {len(replacements)} compressed layers "
-        f"({w4_count} W4A8, {w6_count} W6A8, {int4_count} INT4 ConvRot, {nvfp4_count} NVFP4, {gguf_count} GGUF, {requant_count} converted to INT8); "
-        f"output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"
+        f"RoPE {theta:g}"
     )
+    if quant_summary:
+        info += f"; {len(replacements)} compressed layers ({quant_summary})"
+    info += f"; output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"
     if qwen35:
         info += (
             f"; hybrid attention: {p['layer_types'].count('linear_attention')} linear / "

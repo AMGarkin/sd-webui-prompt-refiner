@@ -20,6 +20,7 @@ class Qwen35Config(PretrainedConfig):
     model_type = "prompt_refiner_qwen35"
 
     def __init__(self, **kwargs):
+        """Merge overrides with dense text defaults and infer hybrid layer types."""
         defaults = dict(
             vocab_size=248320,
             hidden_size=4096,
@@ -60,12 +61,14 @@ class HybridCache:
     is_compileable = False
 
     def __init__(self):
+        """Initialize empty attention, convolution, and recurrent caches."""
         self.length = 0
         self.kv = {}
         self.conv = {}
         self.recurrent = {}
 
     def get_seq_length(self, *args):
+        """Return the number of tokens already processed by this cache."""
         return self.length
 
 
@@ -73,6 +76,7 @@ class RMSNorm(nn.Module):
     """Qwen3.5 uses zero-centered weights except in its gated DeltaNet output norm."""
 
     def __init__(self, width, eps, additive=True):
+        """Create normalization weights with additive or gated scaling."""
         super().__init__()
         self.weight = nn.Parameter(
             torch.zeros(width) if additive else torch.ones(width)
@@ -80,6 +84,7 @@ class RMSNorm(nn.Module):
         self.eps, self.additive = eps, additive
 
     def forward(self, x, gate=None):
+        """Normalize in FP32 and apply additive weights or a SiLU output gate."""
         normalized = x.float() * torch.rsqrt(
             x.float().square().mean(-1, keepdim=True) + self.eps
         )
@@ -176,6 +181,7 @@ class GatedDeltaNet(nn.Module):
     """Causal depthwise convolution followed by gated recurrent linear attention."""
 
     def __init__(self, config, index):
+        """Create convolution, recurrent attention, and gated projection weights."""
         super().__init__()
         self.config, self.index = config, index
         self.key_dim = config.linear_num_key_heads * config.linear_key_head_dim
@@ -202,6 +208,7 @@ class GatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(self.value_dim, config.hidden_size, bias=False)
 
     def forward(self, x, cache):
+        """Apply gated delta attention and update optional convolution and recurrent caches."""
         batch, length, _ = x.shape
         config = self.config
         projected = self.in_proj_qkv(x).transpose(1, 2)
@@ -244,6 +251,7 @@ class GatedAttention(nn.Module):
     """Full causal GQA with per-head output gates and partial text-only rotary positions."""
 
     def __init__(self, config, index):
+        """Create grouped-query attention projections, output gates, and Q/K norms."""
         super().__init__()
         self.config, self.index = config, index
         inner = config.num_attention_heads * config.head_dim
@@ -256,6 +264,7 @@ class GatedAttention(nn.Module):
         self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps)
 
     def forward(self, x, positions, cache):
+        """Apply rotary causal attention with output gating and optional KV caching."""
         batch, length, _ = x.shape
         c = self.config
         q, gate = (
@@ -282,6 +291,7 @@ class GatedAttention(nn.Module):
         cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
 
         def rotate(tensor):
+            """Rotate the positional prefix while preserving the remaining channels."""
             part, tail = tensor[..., :rotary], tensor[..., rotary:]
             left, right = part.chunk(2, -1)
             rotated = part * cos + torch.cat((-right, left), dim=-1) * sin
@@ -316,6 +326,7 @@ class MLP(nn.Module):
     """SwiGLU feed-forward block shared by both layer types."""
 
     def __init__(self, config):
+        """Create the gate, expansion, and output projections for SwiGLU."""
         super().__init__()
         self.gate_proj = nn.Linear(
             config.hidden_size, config.intermediate_size, bias=False
@@ -328,6 +339,7 @@ class MLP(nn.Module):
         )
 
     def forward(self, x):
+        """Apply the SwiGLU feed-forward projection."""
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -335,6 +347,7 @@ class DecoderLayer(nn.Module):
     """Pre-norm hybrid decoder layer, retaining Hugging Face checkpoint tensor names."""
 
     def __init__(self, config, index):
+        """Build the configured attention block, normalization layers, and MLP."""
         super().__init__()
         self.kind = config.layer_types[index]
         if self.kind == "linear_attention":
@@ -346,6 +359,7 @@ class DecoderLayer(nn.Module):
         self.mlp = MLP(config)
 
     def forward(self, x, positions, cache):
+        """Apply hybrid attention and feed-forward updates with residual connections."""
         norm = self.input_layernorm(x)
         out = (
             self.linear_attn(norm, cache)
@@ -360,6 +374,7 @@ class TextModel(nn.Module):
     """Language backbone only; deliberately omits vision and MTP weights."""
 
     def __init__(self, config):
+        """Build token embeddings, hybrid decoder layers, and final normalization."""
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
@@ -376,6 +391,7 @@ class Qwen35ForCausalLM(PreTrainedModel, GenerationMixin):
     _supports_sdpa = True
 
     def __init__(self, config):
+        """Build the text backbone and language output head, then initialize weights."""
         super().__init__(config)
         self.model = TextModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
@@ -383,12 +399,14 @@ class Qwen35ForCausalLM(PreTrainedModel, GenerationMixin):
 
     @classmethod
     def _supports_default_dynamic_cache(cls):
+        """Disable the KV-only default cache because hybrid layers need extra state."""
         # A KV-only DynamicCache cannot represent the convolution and delta state.
         return False
 
     def prepare_inputs_for_generation(
         self, input_ids, past_key_values=None, attention_mask=None, **kwargs
     ):
+        """Select uncached tokens and request only the next-token logits."""
         if past_key_values is not None:
             input_ids = input_ids[:, past_key_values.length :]
         return dict(
@@ -410,6 +428,7 @@ class Qwen35ForCausalLM(PreTrainedModel, GenerationMixin):
         return_dict=True,
         **kwargs,
     ):
+        """Compute text logits and return updated hybrid state when caching is enabled."""
         if (
             past_key_values is None
             and attention_mask is not None

@@ -63,33 +63,34 @@ except Exception:  # keeps the tab loadable even if transformers changes its lay
 DEFAULT_PRESETS = {
     "Natural language (Krea / Flux / Qwen-Image / Z-Image)": (
         "You are an expert prompt writer for modern text-to-image models that understand natural language.\n"
-        "Rewrite the user's input into one rich, vivid, well-structured description.\n"
+        "Rewrite the user's input into one clear, visually specific description.\n"
         "Rules:\n"
         "- Start with the main subject and what it is doing, then describe environment, composition, lighting, "
         "materials/textures, colors, mood, and camera/lens details where it makes sense.\n"
-        "- Keep every detail the user gave; never contradict it. Invent only fitting details.\n"
-        "- Use flowing prose, no bullet points, no headings, no negations ('no', 'without').\n"
+        "- Preserve all explicit details and constraints. Add compatible details only when they clarify the scene.\n"
+        "- Use flowing prose with no bullet points or headings. Describe exclusions positively when the meaning stays the same.\n"
         "- If the user wants text in the image, keep it in \"quotation marks\" and say where it is placed.\n"
-        "- Write 2-3 paragraphs at most.\n"
+        "- Use up to three paragraphs. Prioritize visual precision, coherent composition, and fidelity to the user's intent.\n"
         "Respond ONLY with the final prompt. No introduction, no explanation, no quotes around it."
     ),
     "Short idea -> detailed prompt": (
         "You turn a short idea into a detailed image generation prompt.\n"
-        "Expand the idea with a concrete subject, setting, composition, lighting, style and mood. "
-        "Stay faithful to the idea. Output a single paragraph of plain prose.\n"
+        "Use a single paragraph of plain prose. Add concrete details about the subject, setting, composition, "
+        "lighting, style, or mood where they make the image easier to picture. Keep the user's intent and constraints.\n"
         "Respond ONLY with the final prompt."
     ),
     "Danbooru tags (SDXL / Anima / anime)": (
         "You convert and improve prompts for anime-style image models that use Danbooru tags.\n"
         "Output a single comma-separated line of lowercase tags: subject count, character, "
-        "appearance, clothing, pose, expression, setting, lighting, composition, quality tags.\n"
-        "Keep all concepts from the user's input. Do not write sentences.\n"
+        "appearance, clothing, pose, expression, setting, lighting, and composition as relevant.\n"
+        "Keep all concepts from the user's input. Prefer specific tags that clarify the image. Do not write sentences.\n"
         "Respond ONLY with the tag line."
     ),
     "Comma-separated keywords (SD 1.5 / SDXL)": (
         "You improve prompts for Stable Diffusion 1.5 / SDXL.\n"
         "Output one line of comma-separated keywords and short phrases: subject, details, setting, "
-        "lighting, camera, style, quality boosters. Keep everything from the user's input.\n"
+        "lighting, camera, and style as relevant. Keep all details and constraints from the user's input. "
+        "Add phrases only when they improve visual precision or clarify composition.\n"
         "Respond ONLY with the prompt line."
     ),
     "Light polish (keep wording)": (
@@ -97,6 +98,14 @@ DEFAULT_PRESETS = {
         "and add at most a few precise visual details. Keep the user's wording, order and language style "
         "as much as possible.\n"
         "Respond ONLY with the final prompt."
+    ),
+    "Translate to English": (
+        "Translate the user's image or video generation prompt into natural English. "
+        "Preserve the meaning, visual details, style, composition, and all constraints. "
+        "Keep the original structure, including line breaks, lists, and tag separators. "
+        "Leave existing English text, proper names, numbers, prompt syntax, and quoted text meant to appear "
+        "in the image or video unchanged. Do not add, remove, or embellish details.\n"
+        "Respond ONLY with the translated prompt."
     ),
 }
 
@@ -187,6 +196,7 @@ _SIGNATURE_CACHE = {}
 
 
 def _encoder_dirs():
+    """Return existing default and user-configured text encoder directories."""
     dirs = [Path(models_path) / "text_encoder", Path(models_path) / "text_encoders"]
     extra = getattr(shared.cmd_opts, "text_encoder_dir", None)
     if extra:
@@ -230,6 +240,7 @@ def list_encoders():
 # --------------------------------------------------------------------------------------
 
 def _pick_dtype(name: str, device: str):
+    """Resolve the requested compute dtype or choose a device-aware default."""
     if name == "bfloat16":
         return torch.bfloat16
     if name == "float16":
@@ -254,6 +265,7 @@ _ST_DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32
 
 
 def list_lm_heads():
+    """List saved safetensors output heads, creating their directory if needed."""
     try:
         LM_HEAD_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -262,6 +274,7 @@ def list_lm_heads():
 
 
 def _sidecar_shape(path):
+    """Read an output head matrix shape without loading its tensor."""
     from safetensors import safe_open
 
     with safe_open(str(path), "pt", device="cpu") as f:
@@ -277,6 +290,7 @@ def _pick_lm_head(choice, enc_path, vocab, hidden, profile=None):
     from safetensors import safe_open
 
     def validate(path):
+        """Require an existing output head with matching vocabulary and hidden sizes."""
         if not path.is_file():
             raise RuntimeError(f"LM head file not found: {path}")
         if _sidecar_shape(path) != [vocab, hidden]:
@@ -426,6 +440,7 @@ _STATE = {"key": None, "model": None, "tokenizer": None, "info": ""}
 
 
 def unload_model():
+    """Clear cached model references and release unused CPU and CUDA memory."""
     _STATE.update(key=None, model=None, tokenizer=None, info="")
     gc.collect()
     if torch.cuda.is_available():
@@ -434,6 +449,7 @@ def unload_model():
 
 
 def _free_forge_vram():
+    """Try to unload Forge models and release unused CUDA memory."""
     try:
         from backend import memory_management as mm
 
@@ -461,6 +477,7 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
     resolved = models.inspect_profile(path, family)
     tokenizer_dir = models.find_tokenizer(path, resolved, script_path, LOCAL_TOKENIZER_DIR, tokenizer_override)
     def stamp(p):
+        """Return a file identity and change markers for cache invalidation."""
         return (str(p), p.stat().st_mtime_ns, p.stat().st_size) if p.is_file() else (str(p), None, None)
     watched = [path, path.with_suffix(".config.json"), path.parent / "config.json"]
     watched.extend(sorted(tokenizer_dir.glob("*")))
@@ -477,7 +494,11 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
 
     tokenizer = models.load_tokenizer(tokenizer_dir, resolved)
     model, info = build_model(path, dtype, rope_choice, device, keep_q, compress, lm_choice, family)
-    info += f"; tokenizer: {tokenizer_dir}"
+    try:
+        tokenizer_display = os.path.relpath(tokenizer_dir, script_path)
+    except ValueError:  # Windows cannot make paths relative across drives.
+        tokenizer_display = str(tokenizer_dir)
+    info += f"; tokenizer: {tokenizer_display}"
     model.to(device)  # no dtype argument on purpose: keeps rotary buffers in fp32
 
     _STATE.update(key=key, model=model, tokenizer=tokenizer, info=info)
@@ -498,6 +519,7 @@ def _build_chat(system, user, empty_think, tokenizer, family):
 
 
 def _clean_output(text: str) -> str:
+    """Remove reasoning blocks, surrounding code fences, and enclosing quotes."""
     if "</think>" in text and "<think>" not in text:  # template already opened the block (Thinking-2507)
         text = "<think>" + text
     stripped = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
@@ -514,6 +536,7 @@ class _TokenStreamer(BaseStreamer):
     """Collects generated token ids so the UI thread can show live progress."""
 
     def __init__(self, q):
+        """Initialize the event queue, generated token buffer, and timing state."""
         self.q = q
         self.ids = []
         self._skip_prompt = True
@@ -523,6 +546,7 @@ class _TokenStreamer(BaseStreamer):
         self.t_last = None
 
     def put(self, value):
+        """Skip the input prompt, then collect generated tokens and notify the UI."""
         if self._skip_prompt:  # first call carries the prompt itself
             self._skip_prompt = False
             return
@@ -535,15 +559,18 @@ class _TokenStreamer(BaseStreamer):
         self.q.put("tok")
 
     def end(self):
+        """Notify the UI that token streaming has ended."""
         self.q.put("end")
 
 
 class _StopFlag(StoppingCriteria):
     def __call__(self, input_ids, scores, **kwargs):
+        """Return a per-sequence stop mask from the shared cancellation flag."""
         return torch.full((input_ids.shape[0],), _STOP.is_set(), dtype=torch.bool, device=input_ids.device)
 
 
 def _bar(frac, text, busy=False):
+    """Render an escaped progress label and an optional animated progress bar."""
     pct = 100 if frac is None else max(0, min(100, int(frac * 100)))
     anim = "animation:prpulse 1.1s ease-in-out infinite;" if busy else ""
     return (
@@ -577,28 +604,35 @@ def _model_storage_bytes(model):
     return totals
 
 
-def _describe(model, device):
+def _describe(model, device, w8a8_prefill=False):
+    """Summarize model placement, quantization paths, and tensor memory usage."""
     params = list(model.parameters())
     p = params[0]
     s = f"device {p.device}, {str(p.dtype).replace('torch.', '')}, attention: {getattr(model.config, '_attn_implementation', '?')}"
     nq = getattr(model, "_pr_quant_layers", 0)
     if nq:
-        s += (f", {getattr(model, '_pr_w4_layers', 0)} W4A8 layers, {getattr(model, '_pr_w6_layers', 0)} W6A8 layers, "
-              f"{getattr(model, '_pr_int4_layers', 0)} INT4 ConvRot layers, {getattr(model, '_pr_nvfp4_layers', 0)} NVFP4 layers, "
-              f"{getattr(model, '_pr_gguf_layers', 0)} GGUF layers")
         for kind in ("convrot_w4a4", "nvfp4"):
             paths = {getattr(module, "_last_path", "not used yet") for module in model.modules()
                      if isinstance(module, PackedLinear) and module.kind == kind}
             if paths:
                 s += f", {kind}: {', '.join(sorted(paths))}"
         # Report only storage types actually present in this model, not a previous run.
-        kinds = {module.weight.dtype for module in model.modules() if isinstance(module, QuantLinear)}
+        kinds = {
+            module.weight.dtype for module in model.modules()
+            if isinstance(module, QuantLinear) and module.scale_layout == "row"
+        }
         for dtype in sorted(kinds, key=str):
             state = _TRITON if dtype == torch.int8 else _FP8_TRITON.get(dtype, {"state": None})
             kernel = {True: "Triton (verified)", False: "PyTorch fallback", None: "not verified / PyTorch fallback"}[state["state"]]
             s += f", {str(dtype).replace('torch.', '')} GEMV: {kernel}"
         if getattr(model, "_pr_gguf_layers", 0):
             s += ", GGUF: per-layer dequantization + PyTorch linear"
+        fp8_used = sum(isinstance(module, QuantLinear) and module.fp8_prefill_used for module in model.modules())
+        if fp8_used:
+            s += f", FP8 prefill: {fp8_used} layers used"
+    if w8a8_prefill:
+        used = sum(isinstance(module, QuantLinear) and module.w8a8_used for module in model.modules())
+        s += f", W8A8 prefill: {used} layers used" if used else ", W8A8 prefill: enabled, not used"
     storage = _model_storage_bytes(model)
     s += f", loaded weights/buffers {sum(storage.values()) / 1e9:.2f} GB"
     if device == "cuda":
@@ -617,11 +651,21 @@ def _describe(model, device):
     return s
 
 
+def _configure_quantized_prefill(model, w8a8_enabled):
+    """Apply the W8A8 preference and reset FP8 and W8A8 usage for this run."""
+    for module in model.modules():
+        if isinstance(module, QuantLinear):
+            module.fp8_prefill_used = False
+            module.w8a8_prefill = w8a8_enabled
+            module.w8a8_used = False
+
+
 def run_refine(
     encoder_name, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
     max_new_tokens, seed, device_choice, dtype_choice, rope_choice, keep_loaded, free_vram, empty_think,
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
+    w8a8_prefill=False,
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -685,6 +729,7 @@ def run_refine(
 
             model, tokenizer, device = _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q, compress, lm_choice, family, tokenizer_override)
             t_load = time.time() - t0
+            _configure_quantized_prefill(model, w8a8_prefill)
 
             thinking_only = bool(re.search(r"thinking[-_ ]?2507", encoder_name, re.IGNORECASE))
             thinking_note = ""
@@ -721,6 +766,7 @@ def run_refine(
             gen_kwargs["streamer"] = streamer
             gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_StopFlag()])
             def worker():
+                """Generate tokens in inference mode and forward errors and completion to the UI."""
                 try:
                     with torch.inference_mode():
                         model.generate(**enc, **gen_kwargs)
@@ -734,6 +780,7 @@ def run_refine(
             thread.start()
 
             def snapshot(final=False):
+                """Decode collected output and summarize token counts and generation speed."""
                 ids = list(streamer.ids)
                 n = len(ids)
                 rate = (n - 1) / (time.time() - streamer.t_first) if streamer.t_first and n > 1 else 0.0
@@ -774,8 +821,8 @@ def run_refine(
             if n >= max_new_tokens and not _STOP.is_set():
                 limit_note = " Token limit reached - raise 'Max new tokens' (thinking models often need 2000+)."
             status = (f"{thinking_note}Done{stopped}.{limit_note}{steady} {n} tokens in {t_gen:.1f}s ({rate:.1f} tok/s), prompt processing {t_first:.1f}s, "
-                      f"model load {t_load:.1f}s, seed {seed}.\n{_STATE['info']}; {_describe(model, device)}")
-            print(f"[Prompt Refiner] Done{stopped}: {n} tokens in {t_gen:.1f}s ({rate:.1f} tok/s), seed {seed}.", flush=True)
+                      f"model load {t_load:.1f}s, seed {seed}.\n{_STATE['info']}; {_describe(model, device, w8a8_prefill)}")
+            print("[Prompt Refiner] " + status.replace("\n", "\n[Prompt Refiner] "), flush=True)
             completed = True
             yield result, status, _bar(1.0, f"Done{stopped} - {n} tokens, {rate:.1f} tok/s")
         except (MissingLMHeadError, models.UnknownModelSignatureError) as exc:
@@ -815,6 +862,7 @@ SEND_JS = """
 
 
 def on_ui_tabs():
+    """Build the Prompt Refiner tab, restore preferences, and wire UI callbacks."""
     preset_message = ""
     try:
         presets = load_presets()
@@ -907,6 +955,10 @@ def on_ui_tabs():
             with gr.Row():
                 keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)")
                 compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
+            w8a8 = gr.Checkbox(
+                value=False, label="Use INT8 arithmetic for prompt processing (experimental)",
+                info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
+            )
 
         with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False):
             gr.Markdown(
@@ -946,7 +998,7 @@ def on_ui_tabs():
             "family": family, "tokenizer_directory": tokenizer_override,
             "device": device, "dtype": dtype, "rope": rope,
             "keep_loaded": keep_loaded, "free_vram": free_vram,
-            "keep_quantized": keep_q, "compress": compress,
+            "keep_quantized": keep_q, "compress": compress, "w8a8_prefill": w8a8,
             "lm_head": lm_choice, "lm_head_int8": lm_int8, "lm_head_repo": lm_repo,
         }
         choices = {
@@ -969,6 +1021,7 @@ def on_ui_tabs():
         def _remember(key):
             """Bind a single control to avoid overwriting other concurrent changes."""
             def changed(value):
+                """Save the changed preference and display any persistence error."""
                 message = settings.update(key, value)
                 return gr.update(value=message, visible=bool(message))
             return changed
@@ -983,6 +1036,7 @@ def on_ui_tabs():
             show_progress="hidden",
         )
         def _refresh(current):
+            """Refresh encoder choices while preserving a still-valid selection."""
             names = list_encoders()
             return gr.update(choices=names, value=current if current in names else (names[0] if names else None))
 
@@ -1012,7 +1066,7 @@ def on_ui_tabs():
         run_btn.click(
             _run_with_details,
             inputs=[encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
-                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think, keep_q, compress, lm_choice, family, tokenizer_override, presence],
+                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think, keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

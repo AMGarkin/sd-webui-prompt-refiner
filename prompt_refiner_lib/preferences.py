@@ -12,6 +12,7 @@ class SettingsStore:
     """Validate saved controls and atomically replace their JSON file on each change."""
 
     def __init__(self, path, defaults, choices=None, ranges=None):
+        """Load valid saved preferences over defaults and report read failures."""
         self.path = Path(path)
         self.defaults = defaults
         self.choices = choices or {}

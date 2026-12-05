@@ -221,6 +221,8 @@ __marimo__/
 
 # custom
 .DS_Store/
+/.codex/
+/AGENTS.md
 /presets.json
 /tokenizer/**
 !/tokenizer/README.txt

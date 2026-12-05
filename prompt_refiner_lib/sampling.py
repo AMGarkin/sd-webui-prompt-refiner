@@ -29,6 +29,7 @@ class GeneratedTokenPresencePenalty:
     """
 
     def __init__(self, prompt_length, penalty):
+        """Validate and store the input prefix length and presence penalty."""
         self.prompt_length = int(prompt_length)
         self.penalty = float(penalty)
         if self.prompt_length < 0:
@@ -37,6 +38,7 @@ class GeneratedTokenPresencePenalty:
             raise ValueError("Presence penalty must be between 0 and 2.")
 
     def __call__(self, input_ids, scores):
+        """Subtract the penalty once per token seen in the generated suffix."""
         generated = input_ids[:, self.prompt_length:]
         if self.penalty == 0 or generated.shape[1] == 0:
             return scores

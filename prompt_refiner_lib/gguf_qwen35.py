@@ -77,6 +77,7 @@ def configure(checkpoint):
         raise ValueError("Invalid Qwen3.5 GGUF MTP layer count.")
 
     def add(key, tensor, row_slice=None):
+        """Register a unique tensor mapping with its slice and permutations."""
         if key in checkpoint.tensors:
             raise ValueError(f"Duplicate Qwen3.5 GGUF mapping: {key}")
         checkpoint.tensors[key] = tensor

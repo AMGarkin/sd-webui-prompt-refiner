@@ -15,12 +15,15 @@ class TensorSlice:
     """Provide the shape/dtype subset of the safetensors slice API."""
 
     def __init__(self, shape, dtype):
+        """Store the logical tensor shape and storage dtype."""
         self.shape, self.dtype = shape, dtype
 
     def get_shape(self):
+        """Return the logical tensor shape."""
         return self.shape
 
     def get_dtype(self):
+        """Return the tensor storage dtype."""
         return self.dtype
 
 
@@ -30,9 +33,11 @@ class SafeCheckpoint:
     is_gguf = False
 
     def __init__(self, path):
+        """Store the safetensors checkpoint path for deferred opening."""
         self.path = path
 
     def __enter__(self):
+        """Open CPU tensor access and validate quantization metadata."""
         from safetensors import safe_open
 
         self.file = safe_open(str(self.path), "pt", device="cpu")
@@ -70,18 +75,23 @@ class SafeCheckpoint:
             raise
 
     def __exit__(self, *args):
+        """Close the underlying safetensors context."""
         return self.file.__exit__(*args)
 
     def keys(self):
+        """Return stored tensor keys and synthesized metadata keys."""
         return self.keyset
 
     def metadata(self):
+        """Return the checkpoint header metadata."""
         return self.info
 
     def get_tensor(self, key):
+        """Return a stored tensor or synthesized quantization metadata."""
         return self.extra[key] if key in self.extra else self.file.get_tensor(key)
 
     def get_slice(self, key):
+        """Return a lazy slice of a stored tensor."""
         return self.file.get_slice(key)
 
 
@@ -120,6 +130,7 @@ class GGUFCheckpoint:
     is_gguf = True
 
     def __init__(self, path):
+        """Open the GGUF reader and map supported language-model tensors."""
         import gguf
 
         self.reader = gguf.GGUFReader(str(path))
@@ -157,20 +168,25 @@ class GGUFCheckpoint:
                 )
 
     def __enter__(self):
+        """Return the initialized checkpoint for context-managed access."""
         return self
 
     def __exit__(self, *args):
+        """Release mapped tensor references and the GGUF reader."""
         # Modules copy packed bytes, so the reader can release its mmap after load.
         self.tensors.clear()
         self.reader = None
 
     def keys(self):
+        """Return the mapped language-model tensor keys."""
         return self.tensors.keys()
 
     def metadata(self):
+        """Return GGUF metadata excluding tokenizer arrays."""
         return self.info
 
     def shape(self, key):
+        """Return the logical Hugging Face shape of a mapped tensor."""
         if self.is_qwen35:
             from .gguf_qwen35 import shape
 
@@ -178,6 +194,7 @@ class GGUFCheckpoint:
         return tuple(int(v) for v in reversed(self.tensors[key].shape))
 
     def get_slice(self, key):
+        """Expose logical shape and storage dtype without decoding weights."""
         return TensorSlice(self.shape(key), self.tensors[key].tensor_type.name)
 
     def packed(self, key, dtype=torch.float32):
