@@ -6,7 +6,7 @@ The LLM is the very same text encoder file you already use for image generation
 (e.g. qwen3vl_4b_fp8_scaled.safetensors from models/text_encoder).
 No Ollama / LM Studio / external server is needed.
 
-Supported: text-only Qwen3, Qwen3-VL, Qwen2.5-VL, and dense Qwen3.5 9B.
+Supported: text-only Qwen3, Qwen3-VL, Qwen2.5-VL, and dense Qwen3.5 4B / 9B.
 Safetensors and GGUF are accepted; Qwen3.5 supports safetensors and standard llama.cpp GGUF.
 Compressed layouts include scaled FP8, INT8, INT8 ConvRot, and Neo W4A8.
 MoE, other model families, and image inputs are not supported.
@@ -24,6 +24,7 @@ import threading
 import tempfile
 import time
 import traceback
+from contextlib import ExitStack
 from pathlib import Path
 
 import gradio as gr
@@ -512,10 +513,34 @@ def _build_chat(system, user, empty_think, tokenizer, family):
         messages.append({"role": "system", "content": system.strip()})
     messages.append({"role": "user", "content": user.strip()})
     kwargs = {"enable_thinking": False} if empty_think and family in ("Qwen3", "Qwen3.5") else {}
+    if not tokenizer.chat_template:
+        kwargs["chat_template"] = models.CHATML_TEMPLATE
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kwargs)
     if empty_think and family in ("Qwen3", "Qwen3.5") and not text.rstrip().endswith("</think>"):
         text += "<think>\n\n</think>\n\n"
     return text
+
+
+def _build_base_completion(system, user):
+    """Provide plain-text continuation cues and examples for built-in Anima prompt presets."""
+    examples = ()
+    if system == DEFAULT_PRESETS["Danbooru tags (SDXL / Anima / anime)"]:
+        examples = (
+            ("a girl reading by a window", "1girl, solo, reading, book, window, indoors, sunlight"),
+            ("a boy with a blue umbrella", "1boy, solo, blue umbrella, holding umbrella, rain, outdoors"),
+        )
+    elif system in (
+        DEFAULT_PRESETS["Natural language (Krea / Flux / Qwen-Image / Z-Image)"],
+        DEFAULT_PRESETS["Short idea -> detailed prompt"],
+    ):
+        examples = (
+            ("a red bicycle in the rain", "A red bicycle leans against a brick wall on a rainy street, with droplets on its frame and reflections in the wet pavement."),
+            ("a white cat on a windowsill", "A white cat rests on a wooden windowsill in soft afternoon light, its fur glowing against the shadowed room."),
+        )
+    task = [system.strip()] if system.strip() else []
+    task.extend(f"Idea: {idea}\nImage prompt: {answer}" for idea, answer in examples)
+    task.append(f"Idea: {user.strip()}\nImage prompt:")
+    return "\n\n".join(task)
 
 
 def _clean_output(text: str) -> str:
@@ -604,11 +629,14 @@ def _model_storage_bytes(model):
     return totals
 
 
-def _describe(model, device, w8a8_prefill=False):
+def _describe(model, device, w8a8_prefill=False, forge_managed=False):
     """Summarize model placement, quantization paths, and tensor memory usage."""
     params = list(model.parameters())
     p = params[0]
-    s = f"device {p.device}, {str(p.dtype).replace('torch.', '')}, attention: {getattr(model.config, '_attn_implementation', '?')}"
+    device = torch.device(device)
+    attention = "Forge Neo" if forge_managed else getattr(model.config, "_attn_implementation", "?")
+    placement = f"Forge execution device {device}" if forge_managed else f"device {p.device}"
+    s = f"{placement}, first weight {str(p.dtype).replace('torch.', '')}, attention: {attention}"
     nq = getattr(model, "_pr_quant_layers", 0)
     if nq:
         for kind in ("convrot_w4a4", "nvfp4"):
@@ -633,20 +661,22 @@ def _describe(model, device, w8a8_prefill=False):
     if w8a8_prefill:
         used = sum(isinstance(module, QuantLinear) and module.w8a8_used for module in model.modules())
         s += f", W8A8 prefill: {used} layers used" if used else ", W8A8 prefill: enabled, not used"
-    storage = _model_storage_bytes(model)
-    s += f", loaded weights/buffers {sum(storage.values()) / 1e9:.2f} GB"
-    if device == "cuda":
-        free, total = torch.cuda.mem_get_info()
-        allocated = torch.cuda.memory_allocated() / 1e9
-        peak = torch.cuda.max_memory_allocated() / 1e9
-        reserved = torch.cuda.memory_reserved() / 1e9
+    if not forge_managed:
+        storage = _model_storage_bytes(model)
+        s += f", loaded weights/buffers {sum(storage.values()) / 1e9:.2f} GB"
+        if device.type == "cuda":
+            s += f" (CUDA {storage.get('cuda', 0) / 1e9:.2f} GB, CPU {storage.get('cpu', 0) / 1e9:.2f} GB)"
+    if device.type == "cuda":
+        free, total = torch.cuda.mem_get_info(device)
+        allocated = torch.cuda.memory_allocated(device) / 1e9
+        peak = torch.cuda.max_memory_allocated(device) / 1e9
+        reserved = torch.cuda.memory_reserved(device) / 1e9
         s += (
-            f" (CUDA {storage.get('cuda', 0) / 1e9:.2f} GB, CPU {storage.get('cpu', 0) / 1e9:.2f} GB)"
-            f", GPU {torch.cuda.get_device_name(0)}, physical VRAM in use {(total - free) / 1e9:.1f}/{total / 1e9:.1f} GB"
+            f", GPU {torch.cuda.get_device_name(device)}, physical VRAM in use {(total - free) / 1e9:.1f}/{total / 1e9:.1f} GB"
             f", PyTorch CUDA allocated {allocated:.2f} GB, peak this run {peak:.2f} GB, reserved {reserved:.2f} GB (process totals)"
         )
         n_cpu = sum(1 for q in params if q.device.type == "cpu")
-        if n_cpu:
+        if n_cpu and not forge_managed:
             s += f" - WARNING: {n_cpu} weight tensors are still on the CPU"
     return s
 
@@ -665,7 +695,7 @@ def run_refine(
     max_new_tokens, seed, device_choice, dtype_choice, rope_choice, keep_loaded, free_vram, empty_think,
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
-    w8a8_prefill=False,
+    w8a8_prefill=False, use_forge_encoder=False,
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -673,20 +703,22 @@ def run_refine(
         print(f"[Prompt Refiner] Skipped: {message}", flush=True)
         yield gr.update(), message, ""
         return
-    if not encoder_name:
+    if not encoder_name and not use_forge_encoder:
         message = "Select a supported Qwen safetensors or GGUF encoder first."
         print(f"[Prompt Refiner] Skipped: {message}", flush=True)
         yield gr.update(), message, ""
         return
 
     max_new_tokens = int(max_new_tokens)
-    with _RUN_LOCK:
+    source = "active Forge encoder" if use_forge_encoder else encoder_name
+    with _RUN_LOCK, ExitStack() as run_context:
         _STOP.clear()
-        print(f"[Prompt Refiner] Starting refinement: {encoder_name}", flush=True)
+        print(f"[Prompt Refiner] Starting refinement: {source}", flush=True)
         t0 = time.time()
         model = tokenizer = enc = thread = None
         errors = []
         released = completed = False
+        base_completion = False
 
         def release_run(exc=None):
             """Drop tensor owners before collecting garbage and returning CUDA cache.
@@ -716,27 +748,55 @@ def run_refine(
                 )
             errors.clear()
             model = tokenizer = enc = None
-            unload_model()
+            if not use_forge_encoder:
+                unload_model()
             released = True
 
         try:
-            # Reset before loading so the peak includes model construction and inference.
-            if torch.cuda.is_available() and device_choice != "cpu":
-                torch.cuda.reset_peak_memory_stats()
-            cached = _STATE["model"] is not None
-            msg = "Preparing selected model..." if cached else "Loading model from file (reading and decoding weights)..."
-            yield gr.update(), msg, _bar(None, msg, busy=True)
+            if use_forge_encoder:
+                from modules.call_queue import queue_lock
+                from prompt_refiner_lib.forge_encoder import ForgeEncoderUnavailable, load_active_encoder
 
-            model, tokenizer, device = _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q, compress, lm_choice, family, tokenizer_override)
+                msg = "Preparing the active Forge encoder..."
+                yield gr.update(), msg, _bar(None, msg, busy=True)
+                run_context.enter_context(queue_lock)
+                if _STOP.is_set():
+                    run_context.close()
+                    yield gr.update(), "Stopped before loading the active Forge encoder.", ""
+                    return
+                t0 = time.time()
+                unload_model()
+                try:
+                    model, tokenizer, model_family, details, source, base_completion = load_active_encoder(lm_choice, _pick_lm_head)
+                except ForgeEncoderUnavailable as exc:
+                    run_context.close()
+                    yield gr.update(), str(exc), ""
+                    return
+                device = model.device
+                w8a8_prefill = False
+            else:
+                # Reset before loading so the peak includes model construction and inference.
+                if torch.cuda.is_available() and device_choice != "cpu":
+                    torch.cuda.reset_peak_memory_stats()
+                cached = _STATE["model"] is not None
+                msg = "Preparing selected model..." if cached else "Loading model from file (reading and decoding weights)..."
+                yield gr.update(), msg, _bar(None, msg, busy=True)
+                model, tokenizer, device = _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q, compress, lm_choice, family, tokenizer_override)
+                model_family = model._pr_profile["family"]
+                base_completion = model._pr_profile["base_completion"]
+                details = _STATE["info"]
+                _configure_quantized_prefill(model, w8a8_prefill)
             t_load = time.time() - t0
-            _configure_quantized_prefill(model, w8a8_prefill)
 
-            thinking_only = bool(re.search(r"thinking[-_ ]?2507", encoder_name, re.IGNORECASE))
+            thinking_only = bool(re.search(r"thinking[-_ ]?2507", source, re.IGNORECASE))
             thinking_note = ""
             if thinking_only and empty_think:
                 thinking_note = "This Thinking-2507 checkpoint does not support disabling thinking; the checkbox was ignored. "
                 print(f"[Prompt Refiner] {thinking_note.strip()}", flush=True)
-            text = _build_chat(system_prompt, prompt, empty_think and not thinking_only, tokenizer, model._pr_profile["family"])
+            if base_completion:
+                text = _build_base_completion(system_prompt.strip(), prompt)
+            else:
+                text = _build_chat(system_prompt, prompt, empty_think and not thinking_only, tokenizer, model_family)
             enc = tokenizer(text, return_tensors="pt", add_special_tokens=False).to(device)
             n_prompt = enc["input_ids"].shape[1]
             if n_prompt + max_new_tokens > model.config.max_position_embeddings:
@@ -746,7 +806,8 @@ def run_refine(
             if seed < 0:
                 seed = random.randint(0, 2**31 - 1)
             torch.manual_seed(seed)
-            if device == "cuda":
+            device_type = torch.device(device).type
+            if device_type == "cuda":
                 torch.cuda.manual_seed_all(seed)
 
             eos_ids = [i for i in (tokenizer.convert_tokens_to_ids("<|im_end|>"),
@@ -760,6 +821,8 @@ def run_refine(
                 temperature, top_p, top_k, min_p, rep_penalty,
                 presence_penalty, n_prompt,
             ))
+            if base_completion:
+                gen_kwargs.update(stop_strings=["\nIdea:"], tokenizer=tokenizer)
 
             q = queue.Queue()
             streamer = _TokenStreamer(q)
@@ -784,7 +847,10 @@ def run_refine(
                 ids = list(streamer.ids)
                 n = len(ids)
                 rate = (n - 1) / (time.time() - streamer.t_first) if streamer.t_first and n > 1 else 0.0
-                shown = _clean_output(tokenizer.decode(ids, skip_special_tokens=True)) if ids else ""
+                decoded = tokenizer.decode(ids, skip_special_tokens=True) if ids else ""
+                if base_completion:
+                    decoded = decoded.partition("\nIdea:")[0]
+                shown = _clean_output(decoded)
                 if streamer.t_first is None:
                     label = f"Reading prompt ({n_prompt} tokens)..."
                 else:
@@ -821,15 +887,20 @@ def run_refine(
             if n >= max_new_tokens and not _STOP.is_set():
                 limit_note = " Token limit reached - raise 'Max new tokens' (thinking models often need 2000+)."
             status = (f"{thinking_note}Done{stopped}.{limit_note}{steady} {n} tokens in {t_gen:.1f}s ({rate:.1f} tok/s), prompt processing {t_first:.1f}s, "
-                      f"model load {t_load:.1f}s, seed {seed}.\n{_STATE['info']}; {_describe(model, device, w8a8_prefill)}")
+                      f"model load {t_load:.1f}s, seed {seed}.\n{details}; "
+                      f"{_describe(model, device, w8a8_prefill, forge_managed=use_forge_encoder)}")
+            if use_forge_encoder:
+                release_run()
+                run_context.close()
             print("[Prompt Refiner] " + status.replace("\n", "\n[Prompt Refiner] "), flush=True)
             completed = True
             yield result, status, _bar(1.0, f"Done{stopped} - {n} tokens, {rate:.1f} tok/s")
-        except (MissingLMHeadError, models.UnknownModelSignatureError) as exc:
+        except (MissingLMHeadError, models.UnknownModelSignatureError, models.ConditioningEncoderError) as exc:
             # Known setup failures belong in Status, not Gradio's exception queue.
             message = str(exc)
             print(f"[Prompt Refiner] Setup needed: {message}", flush=True)
             release_run(exc)
+            run_context.close()
             yield gr.update(), message, ""
         except gr.Error as exc:
             release_run(exc)
@@ -837,10 +908,11 @@ def run_refine(
         except Exception as e:
             message = f"{type(e).__name__}: {e}"
             print(f"[Prompt Refiner] Failed: {message}", flush=True)
+            traceback.print_exc()
             release_run(e)
             raise gr.Error(message) from None
         finally:
-            if not released and (not keep_loaded or not completed):
+            if not released and (use_forge_encoder or not keep_loaded or not completed):
                 release_run()
 
 
@@ -875,7 +947,7 @@ def on_ui_tabs():
 
     with gr.Blocks(analytics_enabled=False) as ui:
         gr.Markdown(
-            "Rewrite or expand prompts with your Qwen3, Qwen3-VL, Qwen2.5-VL, or Qwen3.5 9B text encoder (safetensors / GGUF). "
+            "Rewrite or expand prompts with your Qwen3, Qwen3-VL, Qwen2.5-VL, or Qwen3.5 4B / 9B text encoder (safetensors / GGUF). "
             "Runs locally inside Forge - no Ollama or LM Studio needed."
         )
         # Keep prompt editing and generation controls visible; uncommon settings
@@ -886,6 +958,11 @@ def on_ui_tabs():
                 value=encoders[0] if encoders else None, scale=10,
             )
             refresh_btn = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
+        use_forge_encoder = gr.Checkbox(
+            label="Use active Forge encoder (experimental)",
+            value=False,
+            info="Uses the active supported Qwen encoder with Forge's model settings. Untied encoders need their original LM head.",
+        )
         with gr.Row():
             with gr.Column(scale=1):
                 prompt = gr.Textbox(label="Your prompt / idea", lines=8, placeholder="a cat astronaut on mars, cinematic")
@@ -991,7 +1068,7 @@ def on_ui_tabs():
         # Persist only explicitly listed controls. Prompt/result text, unsaved
         # instructions, preset-name drafts, download tokens, and status are excluded.
         controls = {
-            "encoder": encoder, "preset": preset, "max_new_tokens": max_new,
+            "encoder": encoder, "use_forge_encoder": use_forge_encoder, "preset": preset, "max_new_tokens": max_new,
             "disable_thinking": empty_think, "temperature": temperature,
             "top_p": top_p, "top_k": top_k, "min_p": min_p,
             "repetition_penalty": rep_penalty, "presence_penalty": presence, "seed": seed,
@@ -1066,7 +1143,7 @@ def on_ui_tabs():
         run_btn.click(
             _run_with_details,
             inputs=[encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
-                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think, keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8],
+                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think, keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8, use_forge_encoder],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

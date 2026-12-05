@@ -60,6 +60,18 @@ class UnknownModelSignatureError(ValueError):
     """Signal an unfamiliar architecture that needs an original HF config."""
 
 
+class ConditioningEncoderError(ValueError):
+    """Report a conditioning export that omits layers needed for text generation."""
+
+
+def uses_base_completion(family, hidden_size, *identifiers):
+    """Recognize Qwen3 0.6B Base from an encoder filename or original model ID."""
+    return family == "Qwen3" and hidden_size == 1024 and any(
+        re.search(r"(?:^|[-_])qwen[-_.]?3[-_.]?0[._]?6b[-_]base(?:[-_.]|$)", Path(str(value)).name, re.IGNORECASE)
+        for value in identifiers if value
+    )
+
+
 def logical_shape(f, keys, key):
     """Recover unpacked W4A8 dimensions before architecture detection."""
     shape = tuple(f.get_slice(key).get_shape())
@@ -76,7 +88,7 @@ def logical_shape(f, keys, key):
 
 
 def qwen35_profile(f, path, family="Auto"):
-    """Infer the dense MOSS 9B hybrid profile and validate any explicit text config."""
+    """Infer a dense Qwen3.5 hybrid profile and validate any explicit text config."""
     if family not in ("Auto", "Qwen3.5"):
         raise ValueError(
             "Hybrid Qwen3.5 weights conflict with the selected model family."
@@ -172,7 +184,7 @@ def qwen35_profile(f, path, family="Auto"):
                 raise ValueError(
                     f"Qwen3.5 GGUF metadata {suffix} conflicts with tensor dimensions."
                 )
-    known = (
+    signature = (
         vocab,
         hidden,
         len(layers),
@@ -185,10 +197,12 @@ def qwen35_profile(f, path, family="Auto"):
         kdim,
         vdim,
         conv_shape[-1],
-    ) == (248320, 4096, 32, 12288, 16, 4, 256, 16, 32, 128, 128, 4)
+    )
+    known_4b = signature == (248320, 2560, 32, 9216, 16, 4, 256, 16, 32, 128, 128, 4)
+    known = known_4b or signature == (248320, 4096, 32, 12288, 16, 4, 256, 16, 32, 128, 128, 4)
     if not known and not (model_type and all(key in text for key in expected)):
         raise ValueError(
-            "Only the dense Qwen3.5 9B profile is automatic; supply its complete original text config for other dimensions."
+            "Only dense Qwen3.5 4B and 9B are detected automatically; supply the complete original text config for other dimensions."
         )
     for key, value in expected.items():
         if key in text and text[key] != value:
@@ -203,7 +217,7 @@ def qwen35_profile(f, path, family="Auto"):
     if known and kinds != [
         "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in layers
     ]:
-        raise ValueError("Qwen3.5 9B requires full attention every fourth layer.")
+        raise ValueError("This Qwen3.5 profile requires full attention every fourth layer.")
     if text.get("attention_bias", False) or not text.get("attn_output_gate", True):
         raise ValueError("Unsupported Qwen3.5 attention bias/gate configuration.")
     if text.get("hidden_act", "silu") != "silu" or text.get(
@@ -228,14 +242,16 @@ def qwen35_profile(f, path, family="Auto"):
     rotary = int(head_dim * partial)
     if not 0 < partial <= 1 or rotary < 2 or rotary % 2:
         raise ValueError("Invalid Qwen3.5 partial rotary dimension.")
-    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    if tied is not False:
-        raise ValueError("Dense Qwen3.5 requires its separate original output head.")
+    tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings", known_4b))
+    if not isinstance(tied, bool):
+        raise ValueError("Configured tie_word_embeddings must be a boolean.")
+    if tied and not known_4b:
+        raise ValueError("This Qwen3.5 profile requires its separate original output head.")
     return {
         **expected,
         "family": "Qwen3.5",
         "prefix": prefix,
-        "tied": False,
+        "tied": tied,
         "rope_theta": float(
             rope.get(
                 "rope_theta",
@@ -353,6 +369,12 @@ def profile(f, path, family="Auto"):
         )
     intermediate = logical_shape(f, keys, prefix + "layers.0.mlp.gate_proj.weight")[0]
     signature = (hidden, len(layers), intermediate, heads, kv)
+    if chosen == "Qwen3-VL" and signature == (5120, 50, 25600, 64, 8) and prefix + "norm.weight" not in keys:
+        raise ConditioningEncoderError(
+            "This 50-layer Qwen3-VL 32B conditioning export ends before the full decoder's final norm. "
+            "MiniMax H3 can use it for conditioning. Text generation requires a complete 64-layer "
+            "Qwen3-VL 32B export with the final norm and its original LM head."
+        )
     tied = text.get("tie_word_embeddings", config.get("tie_word_embeddings"))
     if tied is None:
         tied = KNOWN[chosen].get(signature)
@@ -491,6 +513,13 @@ def find_tokenizer(path, resolved, forge_root, extension_dir, override=""):
     )
 
 
+CHATML_TEMPLATE = (
+    "{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + "
+    "message['content'] + '<|im_end|>\n' }}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+)
+
+
 def load_tokenizer(path, resolved):
     """Load locally and verify the special tokens used by the chat protocol."""
     from transformers import AutoTokenizer
@@ -513,11 +542,7 @@ def load_tokenizer(path, resolved):
     if not tokenizer.chat_template:
         # Forge ships encoding-only tokenizer configs. These Qwen families use
         # ChatML for text, so a local fallback needs no additional download.
-        tokenizer.chat_template = (
-            "{% for message in messages %}{{ '<|im_start|>' + message['role'] + '\n' + "
-            "message['content'] + '<|im_end|>\n' }}{% endfor %}"
-            "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
-        )
+        tokenizer.chat_template = CHATML_TEMPLATE
     return tokenizer
 
 
@@ -763,7 +788,11 @@ def build_model(
         raise ValueError(
             f"Incomplete model load: missing {set(missing) - allowed_missing}, unexpected {unexpected}"
         )
-    if tied:
+    if qwen35:
+        model.config.tie_word_embeddings = tied
+        if tied:
+            model.lm_head = None
+    elif tied:
         model.lm_head.weight = model.model.embed_tokens.weight
     for name, replacement in replacements.items():
         bias_key = name + ".bias"
@@ -782,6 +811,7 @@ def build_model(
         int4_count,
         nvfp4_count,
     )
+    p["base_completion"] = uses_base_completion(p["family"], p["hidden_size"], path, p["source"])
     model._pr_profile = p
     linear_dtypes = [
         layer.weight.dtype for layer in replacements.values() if isinstance(layer, QuantLinear)
@@ -810,7 +840,9 @@ def build_model(
             f"; hybrid attention: {p['layer_types'].count('linear_attention')} linear / "
             f"{p['layer_types'].count('full_attention')} full; recurrent state: FP32; vision/MTP skipped"
         )
-    if re.search(r"(?:^|[_ .-])base(?:$|[_ .-])", Path(path).stem.lower()):
+    if p["base_completion"]:
+        info += "; base-model completion template"
+    elif re.search(r"(?:^|[_ .-])base(?:$|[_ .-])", Path(path).stem.lower()):
         info += (
             "; WARNING: base checkpoint, not instruction-tuned; chat instructions "
             "may produce repetition or unusable output. Prefer an instruction-tuned encoder."

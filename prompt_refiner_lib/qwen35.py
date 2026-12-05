@@ -177,6 +177,102 @@ def delta_rule(query, key, value, decay, beta, initial=None):
     return torch.stack(outputs, dim=2).transpose(1, 2).to(original_dtype), state
 
 
+def cached_delta_attention(layer, x, config, index, cache):
+    """Compute gated delta state using standalone or borrowed Forge projections."""
+    batch, length, _ = x.shape
+    history = layer.conv1d.kernel_size[0] - 1
+    projected = layer.in_proj_qkv(x).transpose(1, 2)
+    previous = cache.conv.get(index) if cache else None
+    if previous is None:
+        previous = projected.new_zeros(
+            batch, projected.shape[1], history
+        )
+    combined = torch.cat((previous, projected), dim=-1)
+    if cache is not None:
+        cache.conv[index] = combined[:, :, combined.shape[-1] - history:].clone()
+    padding = layer.conv1d.padding[0]
+    mixed = F.silu(layer.conv1d(combined)[:, :, padding : padding + length]).transpose(1, 2)
+    q, k, v = mixed.split((layer.key_dim, layer.key_dim, layer.value_dim), dim=-1)
+    q, k = (
+        t.reshape(
+            batch, length, config.linear_num_key_heads, config.linear_key_head_dim
+        )
+        for t in (q, k)
+    )
+    v = v.reshape(
+        batch, length, config.linear_num_value_heads, config.linear_value_head_dim
+    )
+    decay = -layer.A_log.to(x.device, torch.float32).exp() * F.softplus(
+        layer.in_proj_a(x).float() + layer.dt_bias.to(x.device, torch.float32)
+    )
+    beta = layer.in_proj_b(x).sigmoid()
+    out, state = delta_rule(
+        q, k, v, decay, beta, cache.recurrent.get(index) if cache else None
+    )
+    if cache is not None:
+        cache.recurrent[index] = state
+    z = layer.in_proj_z(x).reshape_as(out)
+    return out, z
+
+
+def cached_gated_attention(layer, x, positions, c, index, cache):
+    """Compute partial rotary GQA with output gating using existing layer weights."""
+    batch, length, _ = x.shape
+    q, gate = (
+        layer.q_proj(x)
+        .reshape(batch, length, c.num_attention_heads, 2 * c.head_dim)
+        .chunk(2, -1)
+    )
+    q = layer.q_norm(q).transpose(1, 2)
+    k = layer.k_norm(
+        layer.k_proj(x).reshape(batch, length, c.num_key_value_heads, c.head_dim)
+    ).transpose(1, 2)
+    v = (
+        layer.v_proj(x)
+        .reshape(batch, length, c.num_key_value_heads, c.head_dim)
+        .transpose(1, 2)
+    )
+    rotary = int(c.head_dim * c.partial_rotary_factor)
+    # All three multimodal position axes coincide for text-only input.
+    freq = positions.float()[..., None] / (
+        c.rope_theta
+        ** (torch.arange(0, rotary, 2, device=x.device).float() / rotary)
+    )
+    angles = torch.cat((freq, freq), dim=-1).unsqueeze(1)
+    cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+
+    def rotate(tensor):
+        """Rotate the positional prefix while preserving the remaining channels."""
+        part, tail = tensor[..., :rotary], tensor[..., rotary:]
+        left, right = part.chunk(2, -1)
+        rotated = part * cos + torch.cat((-right, left), dim=-1) * sin
+        return torch.cat((rotated, tail), dim=-1)
+
+    q, k = rotate(q), rotate(k)
+    past_length = 0
+    if cache is not None:
+        if index in cache.kv:
+            old_k, old_v = cache.kv[index]
+            past_length = old_k.shape[2]
+            k, v = torch.cat((old_k, k), 2), torch.cat((old_v, v), 2)
+        cache.kv[index] = k, v
+    repeat = c.num_attention_heads // c.num_key_value_heads
+    k, v = k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1)
+    mask = None
+    if past_length and length > 1:
+        mask = torch.arange(k.shape[2], device=x.device)[None, :] <= (
+            past_length + torch.arange(length, device=x.device)[:, None]
+        )
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, is_causal=not past_length and length > 1
+    )
+    out = (
+        out.transpose(1, 2).reshape(batch, length, -1)
+        * gate.reshape(batch, length, -1).sigmoid()
+    )
+    return layer.o_proj(out)
+
+
 class GatedDeltaNet(nn.Module):
     """Causal depthwise convolution followed by gated recurrent linear attention."""
 
@@ -209,42 +305,8 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x, cache):
         """Apply gated delta attention and update optional convolution and recurrent caches."""
-        batch, length, _ = x.shape
-        config = self.config
-        projected = self.in_proj_qkv(x).transpose(1, 2)
-        previous = cache.conv.get(self.index) if cache else None
-        if previous is None:
-            previous = projected.new_zeros(
-                batch, projected.shape[1], config.linear_conv_kernel_dim - 1
-            )
-        combined = torch.cat((previous, projected), dim=-1)
-        if cache is not None:
-            cache.conv[self.index] = combined[
-                :, :, -(config.linear_conv_kernel_dim - 1) :
-            ].clone()
-        mixed = F.silu(self.conv1d(combined)).transpose(1, 2)
-        q, k, v = mixed.split((self.key_dim, self.key_dim, self.value_dim), dim=-1)
-        q, k = (
-            t.reshape(
-                batch, length, config.linear_num_key_heads, config.linear_key_head_dim
-            )
-            for t in (q, k)
-        )
-        v = v.reshape(
-            batch, length, config.linear_num_value_heads, config.linear_value_head_dim
-        )
-        decay = -self.A_log.float().exp() * F.softplus(
-            self.in_proj_a(x).float() + self.dt_bias.float()
-        )
-        beta = self.in_proj_b(x).sigmoid()
-        out, state = delta_rule(
-            q, k, v, decay, beta, cache.recurrent.get(self.index) if cache else None
-        )
-        if cache is not None:
-            cache.recurrent[self.index] = state
-        z = self.in_proj_z(x).reshape_as(out)
-        out = self.norm(out, z).reshape(batch, length, self.value_dim)
-        return self.out_proj(out)
+        out, z = cached_delta_attention(self, x, self.config, self.index, cache)
+        return self.out_proj(self.norm(out, z).reshape(*x.shape[:2], self.value_dim))
 
 
 class GatedAttention(nn.Module):
@@ -265,61 +327,7 @@ class GatedAttention(nn.Module):
 
     def forward(self, x, positions, cache):
         """Apply rotary causal attention with output gating and optional KV caching."""
-        batch, length, _ = x.shape
-        c = self.config
-        q, gate = (
-            self.q_proj(x)
-            .reshape(batch, length, c.num_attention_heads, 2 * c.head_dim)
-            .chunk(2, -1)
-        )
-        q = self.q_norm(q).transpose(1, 2)
-        k = self.k_norm(
-            self.k_proj(x).reshape(batch, length, c.num_key_value_heads, c.head_dim)
-        ).transpose(1, 2)
-        v = (
-            self.v_proj(x)
-            .reshape(batch, length, c.num_key_value_heads, c.head_dim)
-            .transpose(1, 2)
-        )
-        rotary = int(c.head_dim * c.partial_rotary_factor)
-        # All three multimodal position axes coincide for text-only input.
-        freq = positions.float()[..., None] / (
-            c.rope_theta
-            ** (torch.arange(0, rotary, 2, device=x.device).float() / rotary)
-        )
-        angles = torch.cat((freq, freq), dim=-1).unsqueeze(1)
-        cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
-
-        def rotate(tensor):
-            """Rotate the positional prefix while preserving the remaining channels."""
-            part, tail = tensor[..., :rotary], tensor[..., rotary:]
-            left, right = part.chunk(2, -1)
-            rotated = part * cos + torch.cat((-right, left), dim=-1) * sin
-            return torch.cat((rotated, tail), dim=-1)
-
-        q, k = rotate(q), rotate(k)
-        past_length = 0
-        if cache is not None:
-            if self.index in cache.kv:
-                old_k, old_v = cache.kv[self.index]
-                past_length = old_k.shape[2]
-                k, v = torch.cat((old_k, k), 2), torch.cat((old_v, v), 2)
-            cache.kv[self.index] = k, v
-        repeat = c.num_attention_heads // c.num_key_value_heads
-        k, v = k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1)
-        mask = None
-        if past_length and length > 1:
-            mask = torch.arange(k.shape[2], device=x.device)[None, :] <= (
-                past_length + torch.arange(length, device=x.device)[:, None]
-            )
-        out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, is_causal=not past_length and length > 1
-        )
-        out = (
-            out.transpose(1, 2).reshape(batch, length, -1)
-            * gate.reshape(batch, length, -1).sigmoid()
-        )
-        return self.o_proj(out)
+        return cached_gated_attention(self, x, positions, self.config, self.index, cache)
 
 
 class MLP(nn.Module):
@@ -453,5 +461,12 @@ class Qwen35ForCausalLM(PreTrainedModel, GenerationMixin):
         x = self.model.norm(x)
         if logits_to_keep:
             x = x[:, -logits_to_keep:]
-        logits = self.lm_head(x)
+        if self.lm_head is None:
+            weight = self.model.embed_tokens.weight
+            if x.shape[:2] == (1, 1):
+                logits = torch.mv(weight, x[0, 0]).view(1, 1, -1)
+            else:
+                logits = F.linear(x, weight)
+        else:
+            logits = self.lm_head(x)
         return CausalLMOutputWithPast(logits=logits, past_key_values=cache)

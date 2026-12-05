@@ -28,7 +28,7 @@ model variant, or GPU backend has been tested end to end.
 | Qwen3 | Z-Image, Flux.2 Klein, Anima | Known dense 0.6B / 1.7B / 4B / 8B / 14B / 32B profiles; base models may follow instructions poorly. |
 | Qwen3-VL | Krea2, Qwen-Image 2.1 | Known dense 2B / 4B / 8B / 32B profiles; only language weights are loaded. |
 | Qwen2.5-VL 7B | Qwen-Image / Qwen-Image-Edit | Preserves biased Q/K/V projections; requires its original output head if omitted. |
-| Qwen3.5 9B (dense) | MOSS-Image | Text-only hybrid Gated DeltaNet/full-attention decoder; safetensors/GGUF; requires its original output head if omitted. |
+| Qwen3.5 4B / 9B (dense) | MOSS-Image | Text-only hybrid Gated DeltaNet/full-attention decoder; safetensors/GGUF; the standard 4B ties its embedding and output weights. |
 
 Inputs are text only. Vision weights and `mmproj` are not needed for refinement.
 MoE (including Qwen3.5 MoE), Gemma, Ministral, CLIP, and T5/UMT5 are not supported
@@ -38,7 +38,8 @@ unknown layouts fail with an error before generation.
 Prefer an instruction-tuned model for prompt rewriting. The extension cannot turn
 base-model weights into an instruction-tuned model. Base checkpoints can work, but instruction following depends on the checkpoint
 and chat template. Anima-identified Qwen3 files prefer Anima's own chat template
-among Forge's bundled tokenizers. Base filenames produce an advisory status warning. **Disable thinking via chat
+among Forge's bundled tokenizers. Recognized Qwen3 0.6B Base models use a plain text completion
+template. Other Base filenames produce an advisory status warning. **Disable thinking via chat
 template** applies to switchable Qwen3 and Qwen3.5; when needed, it adds the standard empty thinking
 block. Completed and unfinished thinking blocks are hidden from displayed output. Thinking
 models can require a larger output token budget. Dedicated Thinking-2507 models
@@ -172,19 +173,21 @@ penalties remain active. Presence penalty is saved in `settings.json` like the
 other sampling controls and defaults to 1.5 when older settings omit it. Explicitly
 saved values, including zero, are preserved.
 
-## Qwen3.5 9B / MOSS-Image
+## Qwen3.5 4B and 9B
 
-Select a dense Qwen3.5 9B `.safetensors` or standard `qwen35` `.gguf` encoder in the usual encoder directory.
+Select a dense Qwen3.5 4B or 9B `.safetensors` or standard `qwen35` `.gguf` encoder in the usual encoder directory.
 **Model family: Auto** recognizes its hybrid tensor layout; an explicit **Qwen3.5**
-selection is also available. The published 9B dimensions are inferred without an
+selection is also available. The published 4B and 9B dimensions are inferred without an
 extra config. Original multimodal HF configs with `text_config` are accepted.
 Other Qwen3.5 sizes and MoE checkpoints are outside this version's advertised scope.
 
 A local text-only decoder runs with Forge's existing Transformers 4.x packages;
 no upgrade, additional language model download, vision tower, or external server
 is required. It preserves the 24 Gated DeltaNet layers, eight gated full-attention
-layers, zero-centered RMSNorm, partial rotary positions (10M theta), and separate
-output head. Generation caches convolution/recurrent states and attention KV per
+layers, zero-centered RMSNorm, and partial rotary positions (10M theta). The
+standard 4B projects onto its input embeddings. In shared mode, the MOSS-Image
+extension's 4B adapter is used by Forge for image conditioning, and the Refiner
+projects directly from the 4B language decoder. Generation caches convolution/recurrent states and attention KV per
 request, then discards them; keeping model weights loaded never shares conversation
 or recurrent state between prompts. Prompt processing uses a chunked delta-rule
 solver, while generated tokens use recurrent updates with FP32 state.
@@ -212,7 +215,7 @@ extension; it does not discover HF index files or combine shards automatically.
 The official prefix and Comfy-style `model.language_model.` prefix are both
 recognized. Community exports may include an output head, but this is not assumed.
 
-If `lm_head.weight` is present, it is used directly. If it is absent, obtain the
+If `lm_head.weight` is present, it is used directly. If it is absent for an untied model such as 9B, obtain the
 head from the exact original checkpoint (for standard weights, `Qwen/Qwen3.5-9B`)
 using the existing **LM head** controls. A head from another fine-tune is not
 interchangeable merely because it has the same dimensions.
@@ -328,7 +331,7 @@ to identify its quantization.
 ## GGUF
 
 Single-file GGUF encoders with architectures `qwen3`, `qwen3vl`, `qwen2vl`
-(Qwen2.5-VL 7B), and `qwen35` (dense Qwen3.5 9B) are accepted. Language tensor names are mapped to the corresponding
+(Qwen2.5-VL 7B), and `qwen35` (dense Qwen3.5 4B / 9B) are accepted. Language tensor names are mapped to the corresponding
 HF backbone; unknown language tensors are rejected. Use the matching local family
 tokenizer as described above. Embedded GGUF tokenizer metadata is not imported.
 Split/sharded GGUF sets must first be merged into one GGUF file outside the extension.
@@ -375,10 +378,10 @@ not been validated end to end.
 Short full-model generation passed with `Qwen3.5-9B-Q4_K_M.gguf` using BF16 on
 CPU. The full 9B GPU attempt exceeded available VRAM on the test card; the mixed
 precision CUDA path is covered by the smaller hybrid regression models above.
-A community MiniMax file can be a pruned encoder: the local file labeled 32B has
-50 language layers, which is not the standard 64-layer Qwen3-VL 32B profile.
-Such variants still need a matching explicit architecture config and original
-output head; storage-format support does not establish language-generation quality.
+The MiniMax H3 Qwen3-VL 32B conditioning export stops after layer 50 and omits the
+final norm and LM head. The MiniMax extension's config describes that conditioning
+tower. For text generation with Qwen3-VL 32B, use a complete 64-layer export with
+its final norm and the original LM head.
 
 Future formats should follow actual Neo encoder availability: AWQ W4A16 may be
 useful for weight-only 4-bit inference; MXFP8 is mainly a newer-hardware path;
@@ -410,7 +413,7 @@ inference caches/temporaries; the process peak is not an isolated model-only mea
 ## Missing LM heads
 
 A diffusion encoder may omit `lm_head.weight`. Known Qwen3 0.6B / 1.7B / 4B and
-Qwen3-VL 2B / 4B profiles tie this weight to embeddings and need no extra file.
+Qwen3-VL 2B / 4B and standard Qwen3.5 4B profiles tie this weight to embeddings and need no extra file.
 Untied models, including Qwen2.5-VL 7B, Qwen3/VL 8B, and Qwen3.5 9B, need the exact original
 output head. A model's hidden size alone is never used to infer weight tying.
 

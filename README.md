@@ -34,6 +34,38 @@ Your model, preset selection, and options are remembered after restarting Forge.
 Your idea and generated result are not saved. **Disable thinking via chat template**
 is checked by default; dedicated thinking-only models cannot reliably disable reasoning.
 
+### Use the active Forge encoder
+
+Generate one image in Forge Neo with a supported checkpoint, then enable
+**Use active Forge encoder (experimental)** in Prompt Refiner.
+
+| Image checkpoint | Shared text encoder |
+| --- | --- |
+| Z-Image, FLUX.2 Klein 4B | Qwen3 4B |
+| Anima | Qwen3 0.6B |
+| Krea2 | Qwen3-VL 4B |
+| FLUX.2 Klein 9B | Qwen3 8B |
+| Qwen-Image, Qwen-Image-Edit | Qwen2.5-VL 7B |
+| Qwen-Image 2.1 | Qwen3-VL 8B |
+| MOSS-Image (Forge built-in or MOSS-Image extension) | Qwen3.5 9B, including INT8 ConvRot |
+| MOSS-Image (MOSS-Image extension with the 4B adapter) | Qwen3.5 4B |
+
+This mode generates text using the active encoder and its tokenizer. Forge
+manages device placement and weight settings. Generate an image again after
+switching the image checkpoint or its components to activate the new encoder.
+Untied encoders also use their original output projection. **Auto** reads an
+embedded head or looks for a matching sidecar when it can identify a single
+active encoder file. You can also select the exact original file under **LM head**.
+Anima's standard Qwen3 0.6B Base file uses a text completion template in both
+loading modes, with examples for the built-in natural-language and Danbooru presets.
+
+The shared mode keeps a KV cache for each refinement. Qwen3.5 also caches its
+DeltaNet recurrent state and convolution history. Shared decoding can still slow down when
+Forge offloads part of the encoder to system RAM. For a speed comparison, start
+with **Max new tokens** set to 128 and use the same prompt,
+preset, and seed in both modes. **Status** reports tokens per second and
+**Model details** shows peak PyTorch CUDA allocation for the process.
+
 ## Supported encoders
 
 | Encoder family | Common Forge Neo use |
@@ -41,7 +73,7 @@ is checked by default; dedicated thinking-only models cannot reliably disable re
 | Qwen3 | Z-Image, Flux.2 Klein, Anima |
 | Qwen3-VL | Krea2, Qwen-Image 2.1 |
 | Qwen2.5-VL 7B | Qwen-Image / Qwen-Image-Edit |
-| Qwen3.5 9B (dense) | MOSS-Image |
+| Qwen3.5 4B / 9B (dense) | MOSS-Image |
 
 Supported layouts include BF16/FP16/FP32, scaled FP8, INT8/ConvRot, W4A8/W6A8,
 INT4 ConvRot, NVFP4, and selected GGUF quantizations. Compatibility depends on the
