@@ -64,6 +64,14 @@ speed or that every 9B/32B export will fit. **Unload Forge's image models from V
 can free memory before loading the encoder. Keeping the refiner loaded occupies
 memory between runs.
 
+**Keep input embeddings in system RAM** is off by default. In standalone CUDA mode
+it leaves an encoder's input table on the CPU when the model has a separate output
+head. The GPU receives only the rows for the current tokens. In BF16 or FP16 this
+saves 1.89 GiB of VRAM for Qwen3.5 9B and transfers 8 KiB of embedding data per
+generated token. The transfers add latency, but generation can speed up if the
+extra room keeps the remaining weights and inference allocations in physical VRAM.
+**Model details** reports the table size in RAM.
+
 - FP8 and INT8/ConvRot are useful starting points when the encoder fits comfortably.
   Supported FP8 storage does not require native FP8 matrix multiplication: the
   extension's fused single-token path reads compressed values directly, and other

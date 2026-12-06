@@ -143,6 +143,9 @@ does not replace your choices or automatically import a `generation_config.json`
   room for inference; a small file does not guarantee low memory use or faster output.
   Quantization can reduce memory, but fast kernels vary by GPU and installed backend.
   CPU inference is available. AMD/ROCm is untested.
+- **Keep input embeddings in system RAM** can free about 1.89 GiB of VRAM for
+  Qwen3.5 9B in BF16 or FP16. Enable it under **Advanced model settings** when loading an
+  encoder with a separate output head on CUDA.
 - **Models unload after refinement by default.** Enable **Keep model loaded** for
   repeated use if you have enough memory. **Model details** shows diagnostics and
   provides a manual unload button. Failed runs always release the refiner's model
@@ -166,3 +169,9 @@ without a traceback; supply the matching original HF config as described there.
 
 Keep shared text encoders in Forge's model directories if you still use them for
 image generation. No separate service or Python package uninstall is needed.
+
+## Credits
+
+Input embedding offloading and the LM head download fallback were adapted from
+Eddie's fork (`eduardoabreu81`). [Embedding offload commit](https://github.com/eduardoabreu81/sd-webui-prompt-refiner/commit/b6fb4ddc5fb73bc90d10f110303bbbf934bda9ce) ·
+[LM head download commit](https://github.com/eduardoabreu81/sd-webui-prompt-refiner/commit/652baabc8a949cacc405ac5e2e71895b29cad64c)

@@ -344,7 +344,13 @@ def _create_lm_head(repo_id, as_int8, token):
     import struct
 
     from huggingface_hub import hf_hub_download, hf_hub_url
+    from huggingface_hub.errors import LocalEntryNotFoundError
     from safetensors.torch import save_file
+
+    try:
+        from huggingface_hub.errors import RemoteEntryNotFoundError
+    except ImportError:
+        from huggingface_hub.errors import EntryNotFoundError as RemoteEntryNotFoundError
 
     repo_id = (repo_id or "").strip()
     if not repo_id:
@@ -357,7 +363,9 @@ def _create_lm_head(repo_id, as_int8, token):
     fname = "model.safetensors"
     try:
         idx = hf_hub_download(repo_id, "model.safetensors.index.json", token=token)
-    except Exception:
+    except LocalEntryNotFoundError:  # Older Hub versions subclass EntryNotFoundError.
+        raise
+    except RemoteEntryNotFoundError:
         idx = None  # single-file repo
     if idx:
         wm = json.loads(Path(idx).read_text(encoding="utf-8"))["weight_map"]
@@ -427,10 +435,10 @@ def create_lm_head_ui(repo_id, as_int8, token):
 
 
 def build_model(path, dtype, rope_choice, work_device="cpu", keep_quantized=True, compress=False,
-                lm_head_choice="Auto", family="Auto"):
+                lm_head_choice="Auto", family="Auto", *, host_embeddings=False):
     """Build a text-only causal model using validated architecture and storage adapters."""
     return models.build_model(path, dtype, rope_choice, work_device, keep_quantized, compress,
-                              lm_head_choice, family, _pick_lm_head)
+                              lm_head_choice, family, _pick_lm_head, host_embeddings=host_embeddings)
 
 
 # --------------------------------------------------------------------------------------
@@ -464,7 +472,7 @@ def _free_forge_vram():
 
 
 def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q=True, compress=False,
-               lm_choice="Auto", family="Auto", tokenizer_override=""):
+               lm_choice="Auto", family="Auto", tokenizer_override="", host_embeddings=False):
     """Cache a model only while its weights, configuration, and tokenizer stay unchanged."""
     path = _ENCODER_PATHS.get(encoder_name)
     if path is None:
@@ -477,6 +485,8 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
     dtype = _pick_dtype(dtype_choice, device)
     resolved = models.inspect_profile(path, family)
     tokenizer_dir = models.find_tokenizer(path, resolved, script_path, LOCAL_TOKENIZER_DIR, tokenizer_override)
+    host_embeddings = device == "cuda" and bool(host_embeddings)
+
     def stamp(p):
         """Return a file identity and change markers for cache invalidation."""
         return (str(p), p.stat().st_mtime_ns, p.stat().st_size) if p.is_file() else (str(p), None, None)
@@ -484,7 +494,7 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
     watched.extend(sorted(tokenizer_dir.glob("*")))
     watched.extend(sorted(LM_HEAD_DIR.glob("*.safetensors")))
     key = (tuple(stamp(p) for p in watched), device, str(dtype), rope_choice, bool(keep_q),
-           bool(compress), lm_choice, family, str(tokenizer_dir))
+           bool(compress), lm_choice, family, str(tokenizer_dir), host_embeddings)
 
     if _STATE["key"] == key and _STATE["model"] is not None:
         return _STATE["model"], _STATE["tokenizer"], device
@@ -494,7 +504,10 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
         _free_forge_vram()
 
     tokenizer = models.load_tokenizer(tokenizer_dir, resolved)
-    model, info = build_model(path, dtype, rope_choice, device, keep_q, compress, lm_choice, family)
+    model, info = build_model(
+        path, dtype, rope_choice, device, keep_q, compress, lm_choice, family,
+        host_embeddings=host_embeddings,
+    )
     try:
         tokenizer_display = os.path.relpath(tokenizer_dir, script_path)
     except ValueError:  # Windows cannot make paths relative across drives.
@@ -695,7 +708,7 @@ def run_refine(
     max_new_tokens, seed, device_choice, dtype_choice, rope_choice, keep_loaded, free_vram, empty_think,
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
-    w8a8_prefill=False, use_forge_encoder=False,
+    w8a8_prefill=False, use_forge_encoder=False, host_embeddings=False,
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -781,7 +794,10 @@ def run_refine(
                 cached = _STATE["model"] is not None
                 msg = "Preparing selected model..." if cached else "Loading model from file (reading and decoding weights)..."
                 yield gr.update(), msg, _bar(None, msg, busy=True)
-                model, tokenizer, device = _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q, compress, lm_choice, family, tokenizer_override)
+                model, tokenizer, device = _get_model(
+                    encoder_name, device_choice, dtype_choice, rope_choice, free_vram,
+                    keep_q, compress, lm_choice, family, tokenizer_override, host_embeddings,
+                )
                 model_family = model._pr_profile["family"]
                 base_completion = model._pr_profile["base_completion"]
                 details = _STATE["info"]
@@ -1029,6 +1045,10 @@ def on_ui_tabs():
             with gr.Row():
                 keep_loaded = gr.Checkbox(value=False, label="Keep model loaded after generation (uses VRAM!)")
                 free_vram = gr.Checkbox(value=True, label="Unload Forge's image models from VRAM before loading the LLM")
+            host_embeddings = gr.Checkbox(
+                value=False, label="Keep input embeddings in system RAM",
+                info="Saves VRAM when loading an encoder with a separate output head on CUDA.",
+            )
             with gr.Row():
                 keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)")
                 compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
@@ -1075,6 +1095,7 @@ def on_ui_tabs():
             "family": family, "tokenizer_directory": tokenizer_override,
             "device": device, "dtype": dtype, "rope": rope,
             "keep_loaded": keep_loaded, "free_vram": free_vram,
+            "host_embeddings": host_embeddings,
             "keep_quantized": keep_q, "compress": compress, "w8a8_prefill": w8a8,
             "lm_head": lm_choice, "lm_head_int8": lm_int8, "lm_head_repo": lm_repo,
         }
@@ -1143,7 +1164,9 @@ def on_ui_tabs():
         run_btn.click(
             _run_with_details,
             inputs=[encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
-                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think, keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8, use_forge_encoder],
+                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think,
+                    keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
+                    use_forge_encoder, host_embeddings],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

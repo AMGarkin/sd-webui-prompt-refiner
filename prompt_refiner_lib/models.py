@@ -64,6 +64,27 @@ class ConditioningEncoderError(ValueError):
     """Report a conditioning export that omits layers needed for text generation."""
 
 
+class _HostEmbedding(torch.nn.Module):
+    """Look up token embeddings in RAM and return the rows to the execution device."""
+
+    def __init__(self, embedding):
+        """Retain the frozen CPU table without affecting model device detection."""
+        super().__init__()
+        self.register_buffer("weight", embedding.weight.detach().cpu())
+        self.padding_idx = embedding.padding_idx
+
+    def _apply(self, fn, recurse=True):
+        """Keep the table on the CPU when the enclosing model moves to CUDA."""
+        return self
+
+    def forward(self, input_ids):
+        """Copy token IDs to the CPU and copy only the selected rows back."""
+        rows = torch.nn.functional.embedding(
+            input_ids.cpu(), self.weight, padding_idx=self.padding_idx
+        )
+        return rows.to(input_ids.device, non_blocking=True)
+
+
 def uses_base_completion(family, hidden_size, *identifiers):
     """Recognize Qwen3 0.6B Base from an encoder filename or original model ID."""
     return family == "Qwen3" and hidden_size == 1024 and any(
@@ -556,8 +577,10 @@ def build_model(
     lm_choice,
     family,
     pick_head,
+    *,
+    host_embeddings=False,
 ):
-    """Construct on meta, assign validated tensors, then install compressed linear modules."""
+    """Assign validated tensors on meta, then install compressed and RAM-backed modules."""
     from transformers import (
         Qwen2Config,
         Qwen2ForCausalLM,
@@ -642,8 +665,10 @@ def build_model(
             sidecar = pick_head(
                 lm_choice, Path(path), p["vocab_size"], p["hidden_size"], p
             )
-        if head is None and sidecar is None and not p["tied"]:
+        tied = head is None and sidecar is None
+        if tied and not p["tied"]:
             raise MissingLMHeadError(p["family"])
+        host_embeddings = host_embeddings and not tied
 
         state, replacements = {}, {}
         gguf_count, w4_count, requant_count = 0, 0, 0
@@ -722,8 +747,11 @@ def build_model(
             if getattr(source, "is_gguf", False):
                 state[target] = source.get_tensor(key).to(target_dtype)
             else:
+                decode_device = (
+                    "cpu" if host_embeddings and target == "model.embed_tokens.weight" else work_device
+                )
                 state[target] = _dequantize(
-                    source, source_keys, key, target_dtype, work_device
+                    source, source_keys, key, target_dtype, decode_device
                 )
 
         expected = model.state_dict()
@@ -780,7 +808,6 @@ def build_model(
             raise ValueError(f"Unexpected language-model tensors: {extras[:5]}")
 
     missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
-    tied = head is None and sidecar is None
     allowed_missing = {name + ".weight" for name in replacements}
     if tied:
         allowed_missing.add("lm_head.weight")
@@ -802,6 +829,9 @@ def build_model(
         setattr(model.get_submodule(parent), attr, replacement)
     if any(t.is_meta for t in list(model.parameters()) + list(model.buffers())):
         raise ValueError("Model still contains uninitialized tensors after loading.")
+    if host_embeddings:
+        embedding = _HostEmbedding(model.model.embed_tokens)
+        model.model.embed_tokens = embedding
     model.requires_grad_(False)
     model.eval()
     model._pr_quant_layers = len(replacements)
@@ -835,6 +865,9 @@ def build_model(
     if quant_summary:
         info += f"; {len(replacements)} compressed layers ({quant_summary})"
     info += f"; output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"
+    if host_embeddings:
+        weight = embedding.weight
+        info += f"; input embeddings in system RAM ({weight.numel() * weight.element_size() / 2**30:.2f} GiB)"
     if qwen35:
         info += (
             f"; hybrid attention: {p['layer_types'].count('linear_attention')} linear / "
