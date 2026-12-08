@@ -395,7 +395,6 @@ def _create_lm_head(repo_id, as_int8, token):
     yield _bar(None, "Converting and saving ...", busy=True), gr.update()
     LM_HEAD_DIR.mkdir(parents=True, exist_ok=True)
     out_name = repo_id.replace("/", "__") + (".int8" if as_int8 else ".bf16") + ".safetensors"
-    out = LM_HEAD_DIR / out_name
     if as_int8:
         q = torch.empty(shape, dtype=torch.int8)
         sc = torch.empty(shape[0], dtype=torch.float32)
@@ -407,6 +406,10 @@ def _create_lm_head(repo_id, as_int8, token):
         tensors = {"lm_head.weight": q, "lm_head.weight_scale": sc.view(-1, 1).contiguous()}
     else:
         tensors = {"lm_head.weight": w.contiguous()}
+    output_dir = LM_HEAD_DIR.resolve()
+    out = (output_dir / out_name).resolve()
+    if out.parent != output_dir:
+        raise RuntimeError("The download must be saved inside the LM head directory.")
     save_file(tensors, str(out), metadata={"source": repo_id, "format": "int8-rowwise" if as_int8 else "dense"})
     mb = out.stat().st_size / 1e6
     names = list_lm_heads()
