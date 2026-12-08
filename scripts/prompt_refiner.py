@@ -407,7 +407,11 @@ def _create_lm_head(repo_id, as_int8, token):
     else:
         tensors = {"lm_head.weight": w.contiguous()}
     output_dir = LM_HEAD_DIR.resolve()
-    out = (output_dir / out_name).resolve()
+    # Check the absolute path before resolve() follows any filesystem links.
+    candidate = os.path.abspath(output_dir / out_name)
+    if not candidate.startswith(str(output_dir) + os.sep) or Path(candidate).parent != output_dir:
+        raise RuntimeError("The download must be saved inside the LM head directory.")
+    out = Path(candidate).resolve()
     if out.parent != output_dir:
         raise RuntimeError("The download must be saved inside the LM head directory.")
     save_file(tensors, str(out), metadata={"source": repo_id, "format": "int8-rowwise" if as_int8 else "dense"})
