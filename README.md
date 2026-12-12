@@ -1,8 +1,8 @@
 # Prompt Refiner for SD WebUI Forge Neo
 
 Rewrite and expand image prompts using a supported text encoder you already have
-in Forge Neo. The extension adds a **Prompt Refiner** tab and runs locally inside
-Forge, without LM Studio, Ollama, or a separate language-model server.
+in Forge Neo. The **Prompt Refiner** tab generates inside Forge by default and
+can also use LM Studio's local server.
 
 ## Install
 
@@ -35,6 +35,33 @@ without expanding the scene. Saved presets take precedence over the built-in lis
 Your model, preset selection, and options are remembered after restarting Forge.
 Your idea and generated result are not saved. **Disable thinking via chat template**
 is checked by default; dedicated thinking-only models cannot reliably disable reasoning.
+
+### Use LM Studio
+
+1. In LM Studio 0.4.0 or later, add a chat model such as a GGUF to your library
+   and start the local server from the **Developer** tab.
+2. In Prompt Refiner, set **Generation backend** to **LM Studio**. If your server
+   uses a custom port or requires an API token, enter it here. The default is
+   `127.0.0.1:1234`.
+3. Click **Refresh models**, choose a model, and click **Refine prompt** as usual.
+
+Prompt Refiner streams the result and shows LM Studio's reported token rate at
+the end. Each refinement is a separate request with chat storage disabled.
+The backend, port, and model choice are remembered. Enter the API token again
+after reloading the tab.
+
+LM Studio manages model loading, GPU offload, and context length. Use **Disable
+reasoning in LM Studio** with models that support turning it off. Reasoning text
+is hidden in the result. The temperature is capped at 1, and the Forge seed and presence penalty
+controls are hidden in this mode. **Unload Forge's image models from VRAM before
+loading the LLM** also applies to LM Studio requests.
+
+Prompt Refiner loads the selected model as needed and releases the used instance
+after every refinement, including after **Stop** and on generation errors.
+If you start image generation during refinement, Forge waits for that cleanup.
+The next refinement loads the model again. **Unload model** also works from
+Prompt Refiner if you need to retry a release. When using an API token, grant it
+permission to load and unload models.
 
 ### Use the active Forge encoder
 

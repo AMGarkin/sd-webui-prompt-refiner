@@ -4,7 +4,7 @@ Prompt Refiner - extension for Forge Classic / Neo
 Adds a "Prompt Refiner" tab that rewrites / expands prompts with a local LLM.
 The LLM is the very same text encoder file you already use for image generation
 (e.g. qwen3vl_4b_fp8_scaled.safetensors from models/text_encoder).
-No Ollama / LM Studio / external server is needed.
+LM Studio's local API is available as an optional generation backend.
 
 Supported: text-only Qwen3, Qwen3-VL, Qwen2.5-VL, and dense Qwen3.5 4B / 9B.
 Safetensors and GGUF are accepted; Qwen3.5 supports safetensors and standard llama.cpp GGUF.
@@ -24,7 +24,7 @@ import threading
 import tempfile
 import time
 import traceback
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import gradio as gr
@@ -39,6 +39,7 @@ if str(EXT_DIR) not in sys.path:
 
 # Forge imports extension scripts without guaranteeing their root is on sys.path.
 from prompt_refiner_lib import checkpoints, models  # noqa: E402
+from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRequest  # noqa: E402
 from prompt_refiner_lib.preferences import SettingsStore  # noqa: E402
 from prompt_refiner_lib.sampling import SAMPLING_DEFAULTS, sampling_kwargs  # noqa: E402
 from prompt_refiner_lib.lm_heads import KNOWN_HEAD_SOURCES, MissingLMHeadError  # noqa: E402
@@ -940,6 +941,180 @@ def run_refine(
 
 
 # --------------------------------------------------------------------------------------
+# LM Studio generation
+# --------------------------------------------------------------------------------------
+
+def run_lm_studio(port, model, token, prompt, system_prompt, temperature, top_p,
+                  top_k, min_p, rep_penalty, max_new_tokens, free_vram, *, disable_reasoning=False):
+    """Run a refinement and release its LM Studio instance before Forge can generate."""
+    prompt = (prompt or "").strip()
+    model = (model or "").strip()
+    if not prompt or not model:
+        yield gr.update(), "Enter a prompt first." if not prompt else "Select an LM Studio model first.", ""
+        return
+    try:
+        request = LMStudioRequest(port, token)
+    except LMStudioError as exc:
+        yield gr.update(), str(exc), ""
+        return
+    payload = {
+        "model": model, "input": prompt, "stream": True, "store": False,
+        "temperature": min(float(temperature), 1.0), "top_p": float(top_p),
+        "top_k": int(top_k), "min_p": float(min_p), "repeat_penalty": float(rep_penalty),
+        "max_output_tokens": int(max_new_tokens),
+    }
+    if system_prompt and system_prompt.strip():
+        payload["system_prompt"] = system_prompt.strip()
+    if disable_reasoning:
+        payload["reasoning"] = "off"
+
+    events = queue.Queue()
+    stopped = threading.Event()
+
+    def worker():
+        """Track the instance across loading, streaming, and confirmed release."""
+        lifecycle = LMStudioRequest(port, token)
+        instance = result = error = release_error = None
+        try:
+            instance = lifecycle.find_loaded_instance(model)
+            if instance is None:
+                if stopped.is_set():
+                    return
+                events.put({"type": "model_load.start"})
+                # Wait for the instance ID even if Stop is pressed during load.
+                instance = lifecycle.load_model(model)
+            if stopped.is_set():
+                return
+            payload["model"] = instance
+            for event in request.stream_chat(payload):
+                if event["type"] == "chat.end":
+                    result = event.get("result")
+                    if not isinstance(result, dict):
+                        result = None
+                        error = "LM Studio sent an invalid final response."
+                else:
+                    events.put(event)
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, LMStudioError) else "LM Studio returned an unexpected response."
+        finally:
+            if instance is not None:
+                events.put({"type": "model_unload.start"})
+                try:
+                    lifecycle.unload_model(instance)
+                except LMStudioError as exc:
+                    release_error = f"Could not release LM Studio model '{instance}': {exc}"
+            events.put({
+                "type": "finished", "result": result, "error": error,
+                "instance": instance, "release_error": release_error,
+            })
+
+    from modules.call_queue import queue_lock
+
+    with _RUN_LOCK, ExitStack() as run_context:
+        _STOP.clear()
+        label = "Waiting for LM Studio..."
+        yield gr.update(), label, _bar(None, label, busy=True)
+        # Forge's image buttons use the same lock, so image generation waits for cleanup.
+        run_context.enter_context(queue_lock)
+        if _STOP.is_set():
+            run_context.close()
+            yield gr.update(), "Stopped by user.", ""
+            return
+        if free_vram:
+            unload_model()
+            _free_forge_vram()
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        fragments = []
+        last_update = 0.0
+        dirty = False
+        phases = {
+            "model_load.start": "LM Studio is loading the model...",
+            "model_unload.start": "LM Studio is releasing the model...",
+            "prompt_processing.start": "LM Studio is reading the prompt...",
+            "reasoning.start": "LM Studio is reasoning...",
+        }
+        try:
+            while True:
+                if _STOP.is_set() and not stopped.is_set():
+                    stopped.set()
+                    request.cancel()
+                    label = "Stopping LM Studio and releasing the model..."
+                    dirty = True
+                try:
+                    event = events.get(timeout=0.1)
+                except queue.Empty:
+                    event = {}
+                kind = event.get("type")
+                if kind == "finished":
+                    break
+                if not stopped.is_set():
+                    if kind == "message.delta" and isinstance(event.get("content"), str):
+                        fragments.append(event["content"])
+                        label = "Generating with LM Studio..."
+                        dirty = True
+                    elif kind in phases:
+                        label = phases[kind]
+                        dirty = True
+                now = time.monotonic()
+                if dirty and now - last_update >= 0.1:
+                    yield _clean_output("".join(fragments)) or gr.update(), label, _bar(None, label, busy=True)
+                    dirty = False
+                    last_update = now
+        finally:
+            stopped_by_user = stopped.is_set() or _STOP.is_set()
+            stopped.set()
+            request.cancel()
+            thread.join()
+        run_context.close()
+
+        result = event["result"] or {}
+        output_items = result.get("output")
+        if isinstance(output_items, list):
+            fragments = [
+                item["content"] for item in output_items
+                if isinstance(item, dict) and item.get("type") == "message"
+                and isinstance(item.get("content"), str)
+            ]
+        output = _clean_output("".join(fragments))
+        if stopped_by_user:
+            status = "Stopped by user."
+            if not event["instance"] and event["error"]:
+                status += f" {event['error']}"
+        elif event["error"]:
+            status = event["error"]
+        else:
+            status = _lm_studio_completion_status(result, max_new_tokens, output)
+        if event["release_error"]:
+            status += f" {event['release_error']}"
+        elif event["instance"]:
+            status += " Model released."
+        details = f"LM Studio · {event['instance'] or model} · 127.0.0.1:{request.port}"
+        progress = "" if stopped_by_user or event["error"] or event["release_error"] else _bar(1.0, status)
+        yield output or gr.update(), f"{status}\n{details}", progress
+
+
+def _lm_studio_completion_status(result, max_new_tokens, output):
+    """Summarize LM Studio's token rate, latency, and final output status."""
+    stats = result.get("stats")
+    if not isinstance(stats, dict):
+        stats = {}
+    elapsed = stats.get("time_to_first_token_seconds")
+    tokens = stats.get("total_output_tokens")
+    rate = stats.get("tokens_per_second")
+    status = "Done."
+    if isinstance(tokens, int) and isinstance(rate, (int, float)):
+        status += f" {tokens} tokens, {rate:.1f} tok/s."
+    if tokens == int(max_new_tokens):
+        status += " Token limit reached."
+    if isinstance(elapsed, (int, float)):
+        status += f" First token in {elapsed:.1f}s."
+    if not output:
+        status += " The model returned no final prompt. Increase Max new tokens or disable reasoning if supported."
+    return status
+
+
+# --------------------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------------------
 
@@ -991,21 +1166,40 @@ def on_ui_tabs():
     with gr.Blocks(analytics_enabled=False) as ui:
         gr.Markdown(
             "Rewrite or expand prompts with your Qwen3, Qwen3-VL, Qwen2.5-VL, or Qwen3.5 4B / 9B text encoder (safetensors / GGUF). "
-            "Runs locally inside Forge - no Ollama or LM Studio needed."
+            "Generate inside Forge or send the request to LM Studio on this computer."
         )
         # Keep prompt editing and generation controls visible; uncommon settings
         # belong in collapsed sections below the main two-column workspace.
-        with gr.Row():
-            encoder = gr.Dropdown(
-                label="Text encoder (models/text_encoder)", choices=encoders,
-                value=encoders[0] if encoders else None, scale=10,
+        backend = gr.Radio(["Forge", "LM Studio"], value="Forge", label="Generation backend")
+        with gr.Column() as forge_controls:
+            with gr.Row():
+                encoder = gr.Dropdown(
+                    label="Text encoder (models/text_encoder)", choices=encoders,
+                    value=encoders[0] if encoders else None, scale=10,
+                )
+                refresh_btn = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
+            use_forge_encoder = gr.Checkbox(
+                label="Use active Forge encoder (experimental)",
+                value=False,
+                info="Uses the active supported Qwen encoder with Forge's model settings. Untied encoders need their original LM head.",
             )
-            refresh_btn = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
-        use_forge_encoder = gr.Checkbox(
-            label="Use active Forge encoder (experimental)",
-            value=False,
-            info="Uses the active supported Qwen encoder with Forge's model settings. Untied encoders need their original LM head.",
-        )
+        with gr.Column(visible=False) as lm_studio_controls:
+            with gr.Row():
+                lm_studio_model = gr.Dropdown(
+                    label="LM Studio model", choices=[], value="", allow_custom_value=True, scale=4,
+                    info="Refresh the list after starting the local server in LM Studio's Developer tab.",
+                )
+                lm_studio_refresh = gr.Button("Refresh models", scale=1)
+            with gr.Row():
+                lm_studio_port = gr.Number(
+                    label="LM Studio port (127.0.0.1)", value=DEFAULT_PORT, precision=0, minimum=1, maximum=65535,
+                )
+                lm_studio_token = gr.Textbox(label="LM Studio API token (if required)", type="password")
+            lm_studio_disable_reasoning = gr.Checkbox(
+                value=False, label="Disable reasoning in LM Studio",
+                info="Enable only for models that support turning reasoning off.",
+            )
+            lm_studio_status = gr.Textbox(label="LM Studio connection status", interactive=False, visible=False)
         with gr.Row():
             with gr.Column(scale=1):
                 prompt = gr.Textbox(label="Your prompt / idea", lines=8, placeholder="a cat astronaut on mars, cinematic")
@@ -1088,7 +1282,7 @@ def on_ui_tabs():
                 info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
             )
 
-        with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False):
+        with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:
             gr.Markdown(
                 "Known tied models need no extra weights. Qwen2.5-VL 7B, Qwen3.5 9B, and untied Qwen3/VL encoders need the exact "
                 "`lm_head.weight` tensor from the original model on Hugging Face; it is stored once in "
@@ -1119,6 +1313,8 @@ def on_ui_tabs():
         # Persist only explicitly listed controls. Prompt/result text, unsaved
         # instructions, preset-name drafts, download tokens, and status are excluded.
         controls = {
+            "backend": backend, "lm_studio_port": lm_studio_port, "lm_studio_model": lm_studio_model,
+            "lm_studio_disable_reasoning": lm_studio_disable_reasoning,
             "encoder": encoder, "use_forge_encoder": use_forge_encoder, "preset": preset, "max_new_tokens": max_new,
             "disable_thinking": empty_think, "preserve_lora": preserve_lora, "temperature": temperature,
             "top_p": top_p, "top_k": top_k, "min_p": min_p,
@@ -1132,15 +1328,21 @@ def on_ui_tabs():
         }
         choices = {
             key: [choice[1] for choice in control.choices] + ([None] if control.value is None else [])
-            for key, control in controls.items() if isinstance(control, gr.Dropdown)
+            for key, control in controls.items()
+            if isinstance(control, gr.Radio) or (isinstance(control, gr.Dropdown) and not control.allow_custom_value)
         }
         ranges = {
             key: (control.minimum, control.maximum)
             for key, control in controls.items() if isinstance(control, gr.Slider)
         }
+        ranges["lm_studio_port"] = (1, 65535)
         settings = SettingsStore(SETTINGS_FILE, {key: control.value for key, control in controls.items()}, choices, ranges)
         for key, control in controls.items():
             control.value = settings.values[key]
+        forge_visible = backend.value == "Forge"
+        for control in (forge_controls, empty_think, presence, seed, lm_head_controls):
+            control.visible = forge_visible
+        lm_studio_controls.visible = not forge_visible
         system_prompt.value = presets.get(preset.value, "")
         preset_name.value = preset.value or ""
         lm_source.value = next((name for name, repo in KNOWN_HEAD_SOURCES.items() if repo == lm_repo.value), next(iter(KNOWN_HEAD_SOURCES)))
@@ -1170,6 +1372,33 @@ def on_ui_tabs():
             return gr.update(choices=names, value=current if current in names else (names[0] if names else None))
 
         refresh_btn.click(_refresh, inputs=[encoder], outputs=[encoder])
+
+        def _switch_backend(selected):
+            """Show controls for the selected generation backend."""
+            forge_visible = selected == "Forge"
+            return (gr.update(visible=forge_visible),) * 5 + (gr.update(visible=not forge_visible),)
+
+        backend.change(
+            _switch_backend, inputs=[backend],
+            outputs=[forge_controls, empty_think, presence, seed, lm_head_controls, lm_studio_controls],
+            show_progress="hidden",
+        )
+
+        def _refresh_lm_studio(port, token, current):
+            """Fetch model keys while preserving a saved or manually entered choice."""
+            try:
+                names = LMStudioRequest(port, token).list_models()
+            except LMStudioError as exc:
+                return gr.update(), gr.update(value=str(exc), visible=True)
+            value = current if current in names or not names else (names[0] if len(names) == 1 else "")
+            message = "" if names else "No chat models found. Add a model in LM Studio and refresh."
+            return gr.update(choices=names, value=value), gr.update(value=message, visible=bool(message))
+
+        lm_studio_refresh.click(
+            _refresh_lm_studio, inputs=[lm_studio_port, lm_studio_token, lm_studio_model],
+            outputs=[lm_studio_model, lm_studio_status], show_progress="hidden",
+        )
+
         lm_refresh.click(lambda cur: gr.update(choices=["Auto"] + list_lm_heads(), value=cur),
                          inputs=[lm_choice], outputs=[lm_choice])
         lm_source.input(lambda name: KNOWN_HEAD_SOURCES.get(name, ""), inputs=[lm_source], outputs=[lm_repo])
@@ -1186,24 +1415,54 @@ def on_ui_tabs():
         delete_btn.click(lambda name: change_preset_ui(name, delete=True), inputs=[preset],
                          outputs=[preset, system_prompt, preset_name, preset_status])
 
-        def _run_with_details(*args):
-            """Keep routine status short and put model diagnostics in their own panel."""
-            for result, message, progress in run_refine(*args):
-                summary, _, details = message.partition("\n")
-                yield result, summary, progress, details
+        def _run_with_details(selected, port, model, token, disable_reasoning, name, idea, system, temp, p, k,
+                              minimum_p, penalty, limit, run_seed, dev, compute, theta, keep, free, *options):
+            """Run the selected backend and separate model diagnostics from status."""
+            if selected == "LM Studio":
+                updates = run_lm_studio(port, model, token, idea, system, temp, p, k, minimum_p, penalty, limit, free,
+                                        disable_reasoning=disable_reasoning)
+            else:
+                updates = run_refine(name, idea, system, temp, p, k, minimum_p, penalty, limit,
+                                     run_seed, dev, compute, theta, keep, free, *options)
+            with closing(updates):
+                for result, message, progress in updates:
+                    summary, _, details = message.partition("\n")
+                    yield result, summary, progress, details
 
         run_btn.click(
             _run_with_details,
-            inputs=[encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
+            inputs=[backend, lm_studio_port, lm_studio_model, lm_studio_token, lm_studio_disable_reasoning,
+                    encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
                     max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think,
                     keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
                     use_forge_encoder, host_embeddings],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )
-        stop_btn.click(lambda: _STOP.set(), inputs=None, outputs=None)
+        stop_btn.click(lambda: _STOP.set(), inputs=None, outputs=None, queue=False)
         reuse_btn.click(lambda t: t, inputs=[output], outputs=[prompt])
-        unload_btn.click(lambda: (unload_model(), ""), outputs=[status, model_details])
+
+        def _unload_selected(selected, port, model, token):
+            """Release the selected backend's model on demand."""
+            with _RUN_LOCK:
+                if selected != "LM Studio":
+                    return unload_model(), ""
+                if not model or not model.strip():
+                    return "Select an LM Studio model first.", ""
+                try:
+                    request = LMStudioRequest(port, token)
+                    instance = request.find_loaded_instance(model.strip())
+                    if instance is None:
+                        return "The selected LM Studio model is already unloaded.", ""
+                    request.unload_model(instance)
+                except LMStudioError as exc:
+                    return f"Could not release the LM Studio model: {exc}", ""
+                return "LM Studio model released.", ""
+
+        unload_btn.click(
+            _unload_selected, inputs=[backend, lm_studio_port, lm_studio_model, lm_studio_token],
+            outputs=[status, model_details],
+        )
 
         send_txt.click(fn=None, inputs=[output, preserve_lora], outputs=None, js=SEND_JS.replace("TAB", "txt2img"))
         send_img.click(fn=None, inputs=[output, preserve_lora], outputs=None, js=SEND_JS.replace("TAB", "img2img"))
