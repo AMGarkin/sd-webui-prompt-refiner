@@ -943,10 +943,30 @@ def run_refine(
 # UI
 # --------------------------------------------------------------------------------------
 
-SEND_JS = """
-(text) => {
+SEND_JS = r"""
+(text, preserveLora) => {
     const ta = gradioApp().querySelector('#TAB_prompt textarea');
     if (ta) {
+        if (preserveLora) {
+            // Include the preceding separator so duplicate tags can be removed cleanly.
+            const loraTag = /[ \t]*(?:,[ \t]*)?(<lora:([^:<>\r\n]+)(?::[^<>\r\n]*)?>)/g;
+            const names = new Set();
+            text = (text ?? '').replace(loraTag, (match, tag, name) => {
+                if (names.has(name)) { return ''; }
+                names.add(name);
+                return match;
+            });
+
+            const preservedTags = [];
+            for (const [, tag, name] of ta.value.matchAll(loraTag)) {
+                if (names.has(name)) { continue; }
+                names.add(name);
+                preservedTags.push(tag);
+            }
+            if (preservedTags.length) {
+                text = [text.trimEnd(), ...preservedTags].filter(Boolean).join(' ');
+            }
+        }
         ta.value = text;
         ta.dispatchEvent(new Event('input', {bubbles: true}));
     }
@@ -1014,6 +1034,10 @@ def on_ui_tabs():
                     send_txt = gr.Button("Send to txt2img")
                     send_img = gr.Button("Send to img2img")
                     reuse_btn = gr.Button("Use result as input")
+                preserve_lora = gr.Checkbox(
+                    value=False, label="Preserve LoRA",
+                    info="Keep LoRA tags from the destination prompt when sending. Result tags take priority.",
+                )
                 progress_html = gr.HTML(value="")
                 status = gr.Textbox(label="Status", interactive=False, lines=2)
                 with gr.Accordion("Model details", open=False):
@@ -1096,7 +1120,7 @@ def on_ui_tabs():
         # instructions, preset-name drafts, download tokens, and status are excluded.
         controls = {
             "encoder": encoder, "use_forge_encoder": use_forge_encoder, "preset": preset, "max_new_tokens": max_new,
-            "disable_thinking": empty_think, "temperature": temperature,
+            "disable_thinking": empty_think, "preserve_lora": preserve_lora, "temperature": temperature,
             "top_p": top_p, "top_k": top_k, "min_p": min_p,
             "repetition_penalty": rep_penalty, "presence_penalty": presence, "seed": seed,
             "family": family, "tokenizer_directory": tokenizer_override,
@@ -1181,8 +1205,8 @@ def on_ui_tabs():
         reuse_btn.click(lambda t: t, inputs=[output], outputs=[prompt])
         unload_btn.click(lambda: (unload_model(), ""), outputs=[status, model_details])
 
-        send_txt.click(fn=None, inputs=[output], outputs=None, js=SEND_JS.replace("TAB", "txt2img"))
-        send_img.click(fn=None, inputs=[output], outputs=None, js=SEND_JS.replace("TAB", "img2img"))
+        send_txt.click(fn=None, inputs=[output, preserve_lora], outputs=None, js=SEND_JS.replace("TAB", "txt2img"))
+        send_img.click(fn=None, inputs=[output, preserve_lora], outputs=None, js=SEND_JS.replace("TAB", "img2img"))
 
     # Forge applies ui-config.json after rendering extension tabs. Its older
     # defaults must not overwrite settings.json or restore text/secrets that this

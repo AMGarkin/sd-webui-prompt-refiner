@@ -22,6 +22,8 @@ packages; it does not install or upgrade them.
    and the tokenizer directory empty unless setup requires an override.
 3. Enter your idea, choose a system prompt preset, and click **Refine prompt**.
 4. Review the result, then click **Send to txt2img** or **Send to img2img**.
+   Enable **Preserve LoRA** to keep `<lora:…>` tags from the destination prompt.
+   Each LoRA name is sent once, with the result's weight when both prompts contain it.
    **Use result as input** lets you refine it again.
 
 Expand **System prompt & presets** to edit instructions. **Save preset** updates
