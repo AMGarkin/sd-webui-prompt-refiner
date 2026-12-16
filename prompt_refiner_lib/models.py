@@ -15,6 +15,9 @@ from .checkpoints import open_checkpoint, read_config
 from .lm_heads import MissingLMHeadError
 from .quantization import (
     GGUFLinear,
+    GPTQLinear,
+    quantize_table,
+    Int8Embedding,
     QuantLinear,
     PackedLinear,
     W4A8Linear,
@@ -94,7 +97,7 @@ def uses_base_completion(family, hidden_size, *identifiers):
 
 
 def logical_shape(f, keys, key):
-    """Recover unpacked W4A8 dimensions before architecture detection."""
+    """Recover logical projection dimensions before architecture detection."""
     shape = tuple(f.get_slice(key).get_shape())
     if not getattr(f, "is_gguf", False) and key.endswith(".weight"):
         info = _read_comfy_quant(f, keys, key[: -len(".weight")])
@@ -669,6 +672,8 @@ def build_model(
         if tied and not p["tied"]:
             raise MissingLMHeadError(p["family"])
         host_embeddings = host_embeddings and not tied
+        gptq = bool(getattr(f, "gptq", None))
+        converted_tables = []
 
         state, replacements = {}, {}
         gguf_count, w4_count, requant_count = 0, 0, 0
@@ -691,6 +696,41 @@ def build_model(
                 raise ValueError(
                     f"Weight shape mismatch in {key}: expected {tuple(module.weight.shape)}, got {shape}."
                 )
+            if key in getattr(source, "gptq", {}):
+                if not isinstance(module, torch.nn.Linear):
+                    raise ValueError(f"Expected a GPTQ linear projection: {key}")
+                packed = GPTQLinear.load(source, key)
+                # Fused DeltaNet reads these small gate matrices directly.
+                if keep_quantized and not target.endswith((".in_proj_a.weight", ".in_proj_b.weight")):
+                    replacements[module_name] = packed
+                else:
+                    state[target] = packed.dense(dtype).contiguous()
+                return
+            if (qwen35 and keep_quantized and not tied and (gptq or compress)
+                    and (target == "lm_head.weight" or
+                         (target == "model.embed_tokens.weight" and not host_embeddings))
+                    and not getattr(source, "is_gguf", False)
+                    and source.get_slice(key).get_dtype() in ("BF16", "F16")
+                    and not _read_comfy_quant(source, source_keys, key[:-7])
+                    and not any(key[:-7] + suffix in source_keys for suffix in
+                                (".weight_scale", ".weight_scale_inv", ".weight_scale_2", ".scale_weight"))):
+                table = quantize_table(source.get_tensor(key), work_device)
+                if target == "lm_head.weight":
+                    replacements[module_name] = QuantLinear(*table, autotune_int8=False)
+                    requant_count += 1
+                    converted_tables.append("output head")
+                else:
+                    replacements[module_name] = Int8Embedding(*table, dtype)
+                    converted_tables.append("embeddings")
+                return
+            if (qwen35 and target == "model.embed_tokens.weight" and not tied
+                    and keep_quantized and not host_embeddings
+                    and not getattr(source, "is_gguf", False)
+                    and source.get_slice(key).get_dtype() == "I8"):
+                quant = _load_quantized(source, source_keys, key)
+                if isinstance(quant, tuple):
+                    replacements[module_name] = Int8Embedding(*quant, dtype)
+                    return
             if isinstance(module, torch.nn.Linear) and keep_quantized:
                 if getattr(source, "is_gguf", False):
                     packed = source.packed(key, dtype)
@@ -834,7 +874,8 @@ def build_model(
         model.model.embed_tokens = embedding
     model.requires_grad_(False)
     model.eval()
-    model._pr_quant_layers = len(replacements)
+    int8_embedding = isinstance(model.model.embed_tokens, Int8Embedding)
+    model._pr_quant_layers = len(replacements) - int(int8_embedding)
     model._pr_gguf_layers, model._pr_w4_layers = gguf_count, w4_count
     model._pr_w6_layers, model._pr_int4_layers, model._pr_nvfp4_layers = (
         w6_count,
@@ -848,6 +889,7 @@ def build_model(
     ]
     int8_count = linear_dtypes.count(torch.int8)
     quant_counts = (
+        (sum(isinstance(m, GPTQLinear) for m in replacements.values()), "GPTQ INT4"),
         (int8_count - requant_count, "INT8"),
         (requant_count, "converted to INT8"),
         (len(linear_dtypes) - int8_count, "FP8"),
@@ -863,7 +905,11 @@ def build_model(
         f"RoPE {theta:g}"
     )
     if quant_summary:
-        info += f"; {len(replacements)} compressed layers ({quant_summary})"
+        info += f"; {model._pr_quant_layers} compressed layers ({quant_summary})"
+    if int8_embedding:
+        info += "; INT8 input embeddings (on-demand)"
+    if converted_tables:
+        info += "; converted to INT8 on load: " + ", ".join(converted_tables)
     info += f"; output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"
     if host_embeddings:
         weight = embedding.weight
@@ -871,8 +917,10 @@ def build_model(
     if qwen35:
         info += (
             f"; hybrid attention: {p['layer_types'].count('linear_attention')} linear / "
-            f"{p['layer_types'].count('full_attention')} full; recurrent state: FP32; vision/MTP skipped"
+            f"{p['layer_types'].count('full_attention')} full; recurrent state: FP32; vision skipped"
         )
+        if "mtp.fc.weight" in keys and not tied and not sidecar:
+            model._pr_mtp_path = path
     if p["base_completion"]:
         info += "; base-model completion template"
     elif re.search(r"(?:^|[_ .-])base(?:$|[_ .-])", Path(path).stem.lower()):

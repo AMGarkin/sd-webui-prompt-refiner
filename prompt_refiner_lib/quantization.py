@@ -1,10 +1,14 @@
 """Validated low-memory INT8, FP8, ConvRot, grouped INT4/INT6, NVFP4, and GGUF operations."""
 
 import json
+from contextvars import ContextVar
 
 import torch
 
 _HADAMARD_CACHE = {}
+# cudaMallocAsync graph allocations have no queryable device pointer during
+# capture. Keep Triton's input and output addresses from the warm-up instead.
+graph_gemv_buffers = ContextVar("graph_gemv_buffers", default=None)
 
 
 def _hadamard(group_size: int, device):
@@ -176,6 +180,30 @@ def _requantize_rows(w, work_device):
     return q.contiguous(), scale.reshape(-1).contiguous(), 0
 
 
+def quantize_table(weight, device):
+    """Convert large vocabulary matrices in bounded chunks without a full FP32 copy."""
+    codes = torch.empty_like(weight, device="cpu", dtype=torch.int8)
+    scales = torch.empty(weight.shape[0], dtype=torch.float32, device="cpu")
+    for start in range(0, len(weight), 4096):
+        rows = slice(start, start + 4096)
+        q, s, _ = _requantize_rows(weight[rows], device)
+        codes[rows].copy_(q)
+        scales[rows].copy_(s)
+    return codes, scales, 0
+
+
+def _undo_rotation(rows, rotation):
+    """Undo ConvRot in FP32, even when Forge enables TF32 for other matmuls."""
+    tf32 = rows.is_cuda and torch.backends.cuda.matmul.allow_tf32
+    try:
+        if tf32:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        return (rows.reshape(-1, rotation.shape[0]) @ rotation).view_as(rows)
+    finally:
+        if tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+
+
 def _dequantize(f, keyset, key, dtype, work_device="cpu"):
     """Decode one weight using its exact layout; never reinterpret packed codes as INT8."""
     info = _read_comfy_quant(f, keyset, key[: -len(".weight")])
@@ -192,18 +220,7 @@ def _dequantize(f, keyset, key, dtype, work_device="cpu"):
         w = w * (_expand_block_scale(scale, *w.shape) if block else scale)
     group = _rotation(info, w.shape[1]) if w.ndim == 2 else 0
     if group:
-        # TF32 truncation would introduce an additional approximation when
-        # undoing the checkpoint's orthogonal rotation in the dense path.
-        previous_tf32 = torch.backends.cuda.matmul.allow_tf32 if w.is_cuda else None
-        try:
-            if w.is_cuda:
-                torch.backends.cuda.matmul.allow_tf32 = False
-            w = (w.reshape(w.shape[0], -1, group) @ _hadamard(group, w.device)).reshape(
-                w.shape
-            )
-        finally:
-            if previous_tf32 is not None:
-                torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+        w = _undo_rotation(w, _hadamard(group, w.device))
     return w.to(dtype)
 
 
@@ -249,9 +266,10 @@ try:
 
     @triton.jit
     def _gemv_quant_kernel(
-        x_ptr, w_ptr, s_ptr, y_ptr, N, K, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr
+        x_ptr, w_ptr, s_ptr, y_ptr, N, K, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+        PAIR: tl.constexpr = False,
     ):
-        """Multiply a vector by quantized weight rows and apply row scales."""
+        """Share quantized weight loads across one or two decode vectors."""
         pid = tl.program_id(0)
         offs_n = pid * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = offs_n < N
@@ -259,6 +277,8 @@ try:
         acc = tl.zeros(
             [BLOCK_N, BLOCK_K], dtype=tl.float32
         )  # reduce once at the end, not every iteration
+        if PAIR:
+            second = tl.zeros([BLOCK_N, BLOCK_K], dtype=tl.float32)
         for k0 in range(0, K, BLOCK_K):
             offs_k = k0 + tl.arange(0, BLOCK_K)
             k_mask = offs_k < K
@@ -269,11 +289,32 @@ try:
                 other=0.0,
             ).to(tl.float32)
             acc += wv * xv[None, :]
+            if PAIR:
+                other = tl.load(x_ptr + K + offs_k, mask=k_mask, other=0.0).to(tl.float32)
+                second += wv * other[None, :]
         res = tl.sum(acc, axis=1)
         sc = tl.load(s_ptr + offs_n, mask=n_mask, other=0.0)
         tl.store(y_ptr + offs_n, (res * sc).to(y_ptr.dtype.element_ty), mask=n_mask)
+        if PAIR:
+            tl.store(y_ptr + N + offs_n, tl.sum(second, axis=1) * sc, mask=n_mask)
 
     _gemv_quant_autotuned = _autotune()(_gemv_quant_kernel)
+
+    @triton.jit
+    def _gptq_gemv(x, packed, scales, y, K, N, BLOCK: tl.constexpr):
+        """Multiply one vector by symmetric INT4 columns, accumulating groups in FP32."""
+        col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        word = tl.arange(0, 16)
+        shift = tl.arange(0, 8) * 4
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for g in range(0, K // 128):
+            bits = tl.load(packed + (g * 16 + word[:, None]) * N + col[None, :])
+            w = ((bits[:, None, :] >> shift[None, :, None]) & 15) - 8
+            vec = tl.load(x + g * 128 + tl.arange(0, 128)).to(tl.float32)
+            dot = tl.sum(tl.reshape(w, (128, BLOCK)).to(tl.float32) * vec[:, None], 0)
+            acc += dot * tl.load(scales + g * N + col).to(tl.float32)
+        tl.store(y + col, acc)
+
     _HAVE_TRITON = True
 except Exception:
     _HAVE_TRITON = False
@@ -286,6 +327,90 @@ def _act_hadamard(group_size, device, dtype):
     if key not in _ACT_H_CACHE:
         _ACT_H_CACHE[key] = _hadamard(group_size, "cpu").to(device=device, dtype=dtype)
     return _ACT_H_CACHE[key]
+
+
+class GPTQLinear(torch.nn.Module):
+    """Symmetric GPTQ INT4 with contiguous groups of 128 and input-axis packing."""
+
+    def __init__(self, packed, scales):
+        """Retain the original packed words and per-group scales."""
+        super().__init__()
+        self.register_buffer("packed", packed)
+        self.register_buffer("scales", scales)
+        self.in_features = packed.shape[0] * 8
+        self.out_features = packed.shape[1]
+        self.use_triton = _HAVE_TRITON
+
+    @classmethod
+    def load(cls, source, key):
+        """Validate sequential groups and symmetric direct or minus-one zero points."""
+        base = key[:-7]
+        indices = source.get_tensor(base + ".g_idx")
+        zeros = source.get_tensor(base + ".qzeros")
+        scales = source.get_tensor(base + ".scales")
+        if not torch.equal(indices, torch.arange(len(indices)) // 128):
+            raise ValueError(f"GPTQ activation ordering is unsupported: {base}")
+        # 0x88888888 as signed int32, or zero minus one in the original GPTQ format.
+        if not ((zeros == -2004318072).all() or (zeros == 0x77777777).all()):
+            raise ValueError(f"Expected symmetric GPTQ INT4 zero points: {base}")
+        if not torch.isfinite(scales).all():
+            raise ValueError(f"Invalid GPTQ scales: {base}")
+        return cls(source.get_tensor(base + ".qweight"), scales)
+
+    def dense(self, dtype):
+        """Expand one projection in bounded chunks for prefill or portable inference."""
+        weight = self.scales.new_empty((self.in_features, self.out_features), dtype=dtype)
+        shifts = torch.arange(0, 32, 4, device=weight.device, dtype=torch.int32)
+        for start in range(0, len(self.scales), 8):
+            words = self.packed[start * 16:(start + 8) * 16]
+            values = (words[:, None, :] >> shifts[None, :, None]).bitwise_and_(15).sub_(8)
+            groups = values.view(-1, 128, self.out_features).float()
+            groups.mul_(self.scales[start:start + 8, None, :])
+            weight[start * 128:(start + 8) * 128].copy_(groups.flatten(0, 1))
+        return weight.t()
+
+    def forward(self, x):
+        """Use a packed single-token CUDA kernel or decode one matrix at a time."""
+        if (self.use_triton and x.is_cuda and x.numel() == self.in_features
+                and self.out_features % 32 == 0):
+            try:
+                buffers = graph_gemv_buffers.get()
+                shape = (*x.shape[:-1], self.out_features)
+                if buffers is None:
+                    x, out = x.contiguous(), x.new_empty(shape)
+                else:
+                    if self not in buffers:
+                        buffers[self] = (x.new_empty(x.shape), x.new_empty(shape))
+                    staging, out = buffers[self]
+                    x = staging.copy_(x)
+                _gptq_gemv[(self.out_features // 32,)](
+                    x, self.packed, self.scales, out, self.in_features, self.out_features, BLOCK=32
+                )
+                return out
+            except Exception:
+                if torch.cuda.is_current_stream_capturing():
+                    raise
+                self.use_triton = False
+        return torch.nn.functional.linear(x, self.dense(x.dtype))
+
+
+class Int8Embedding(torch.nn.Module):
+    """Keep an untied input table compressed and decode only requested token rows."""
+
+    def __init__(self, weight, scale, group_size, dtype):
+        """Store INT8 codes, one multiplier per row and optional ConvRot basis."""
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", scale.reshape(-1, 1))
+        self.register_buffer("rotation", _hadamard(group_size, "cpu") if group_size else None)
+        self.output_dtype = dtype
+
+    def forward(self, input_ids):
+        """Recover the selected embeddings in FP32 before casting to the compute dtype."""
+        rows = self.weight[input_ids].float() * self.scale[input_ids]
+        if self.rotation is not None:
+            rows = _undo_rotation(rows, self.rotation)
+        return rows.to(self.output_dtype)
 
 
 class QuantLinear(torch.nn.Module):
@@ -320,15 +445,26 @@ class QuantLinear(torch.nn.Module):
         if not x2.is_cuda or x2.dtype not in (torch.bfloat16, torch.float16):
             return None
         try:
-            x2 = x2.contiguous()
-            y = torch.empty((1, self.out_features), dtype=x2.dtype, device=x2.device)
+            buffers = graph_gemv_buffers.get()
+            shape = (x2.shape[0], self.out_features)
+            if buffers is None:
+                x2 = x2.contiguous()
+                y = x2.new_empty(shape)
+            else:
+                key = (self, x2.shape[0])
+                if key not in buffers:
+                    buffers[key] = (x2.new_empty(x2.shape), x2.new_empty(shape))
+                staging, y = buffers[key]
+                x2 = staging.copy_(x2)
 
             def grid(meta):
                 """Launch one program per output-row tile."""
                 return (triton.cdiv(self.out_features, meta["BLOCK_N"]),)
 
             args = (x2, self.weight, self.scale, y, self.out_features, self.in_features)
-            if self.weight.dtype == torch.int8 and not self.autotune_int8:
+            if x2.shape[0] == 2:
+                _gemv_quant_kernel[grid](*args, BLOCK_N=4, BLOCK_K=256, num_warps=4, PAIR=True)
+            elif self.weight.dtype == torch.int8 and not self.autotune_int8:
                 # The large Qwen3.5 vocabulary projection runs before the first token.
                 _gemv_quant_kernel[grid](*args, BLOCK_N=8, BLOCK_K=512, num_warps=4)
             else:
@@ -348,6 +484,10 @@ class QuantLinear(torch.nn.Module):
                     return ref
             return y
         except Exception as e:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(f"Triton graph capture failed: {e}") from e
+            if x2.shape[0] == 2:
+                raise RuntimeError("Triton draft verification unavailable") from e
             state["state"] = False
             print(
                 f"[Prompt Refiner] Triton {self.weight.dtype} kernel disabled: {type(e).__name__}: {e}"
@@ -474,7 +614,7 @@ class QuantLinear(torch.nn.Module):
             )
         y = None
         if self.scale_layout == "row":
-            if x2.shape[0] == 1:
+            if x2.shape[0] == 1 or (x2.shape[0] == 2 and getattr(self, "verify_pair", False)):
                 y = self._triton_gemv(x2)
             else:
                 y = self._fp8_linear(x2)

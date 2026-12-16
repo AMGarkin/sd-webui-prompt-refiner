@@ -2,8 +2,8 @@
 
 Implements Qwen3.5's published gated attention and Gated DeltaNet equations.
 References: Hugging Face transformers/models/qwen3_5 (Apache-2.0) and Neo's
-backend/nn/llm/llama.py. Vision and multi-token prediction are not instantiated.
-GenerationMixin supplies sampling, repetition penalties, streaming, and stopping;
+backend/nn/llm/llama.py. An optional MTP head is loaded separately for CUDA decode.
+GenerationMixin supplies the fallback for sampling, streaming, and stopping;
 request-local caches preserve full-attention KV and linear convolution/FP32 state.
 """
 
@@ -59,6 +59,7 @@ class HybridCache:
     """Keep independent per-request state; no recurrent state survives a generation call."""
 
     is_compileable = False
+    static = False
 
     def __init__(self):
         """Initialize empty attention, convolution, and recurrent caches."""
@@ -189,7 +190,11 @@ def cached_delta_attention(layer, x, config, index, cache):
         )
     combined = torch.cat((previous, projected), dim=-1)
     if cache is not None:
-        cache.conv[index] = combined[:, :, combined.shape[-1] - history:].clone()
+        tail = combined[:, :, combined.shape[-1] - history:]
+        if cache.static:
+            previous.copy_(tail)
+        else:
+            cache.conv[index] = tail.clone()
     padding = layer.conv1d.padding[0]
     mixed = F.silu(layer.conv1d(combined)[:, :, padding : padding + length]).transpose(1, 2)
     q, k, v = mixed.split((layer.key_dim, layer.key_dim, layer.value_dim), dim=-1)
@@ -210,7 +215,10 @@ def cached_delta_attention(layer, x, config, index, cache):
         q, k, v, decay, beta, cache.recurrent.get(index) if cache else None
     )
     if cache is not None:
-        cache.recurrent[index] = state
+        if cache.static:
+            cache.recurrent[index].copy_(state)
+        else:
+            cache.recurrent[index] = state
     z = layer.in_proj_z(x).reshape_as(out)
     return out, z
 
@@ -250,6 +258,15 @@ def cached_gated_attention(layer, x, positions, c, index, cache):
 
     q, k = rotate(q), rotate(k)
     past_length = 0
+    if cache is not None and cache.static:
+        keys, values = cache.kv[index]
+        keys.index_copy_(2, positions.flatten(), k)
+        values.index_copy_(2, positions.flatten(), v)
+        out = F.scaled_dot_product_attention(
+            q, keys, values, attn_mask=cache.mask, enable_gqa=True
+        )
+        return layer.o_proj(out.transpose(1, 2).reshape(batch, length, -1)
+                            * gate.reshape(batch, length, -1).sigmoid())
     if cache is not None:
         if index in cache.kv:
             old_k, old_v = cache.kv[index]
@@ -305,6 +322,8 @@ class GatedDeltaNet(nn.Module):
 
     def forward(self, x, cache):
         """Apply gated delta attention and update optional convolution and recurrent caches."""
+        if cache is not None and cache.static and cache.fused:
+            return cache.delta(self, x)
         out, z = cached_delta_attention(self, x, self.config, self.index, cache)
         return self.out_proj(self.norm(out, z).reshape(*x.shape[:2], self.value_dim))
 
@@ -357,7 +376,7 @@ class DecoderLayer(nn.Module):
     def __init__(self, config, index):
         """Build the configured attention block, normalization layers, and MLP."""
         super().__init__()
-        self.kind = config.layer_types[index]
+        self.kind = config.layer_types[index] if index >= 0 else "full_attention"
         if self.kind == "linear_attention":
             self.linear_attn = GatedDeltaNet(config, index)
         else:
@@ -469,4 +488,5 @@ class Qwen35ForCausalLM(PreTrainedModel, GenerationMixin):
                 logits = F.linear(x, weight)
         else:
             logits = self.lm_head(x)
-        return CausalLMOutputWithPast(logits=logits, past_key_values=cache)
+        return CausalLMOutputWithPast(logits=logits, past_key_values=cache,
+                                     hidden_states=(x,) if kwargs.get("output_hidden_states") else None)

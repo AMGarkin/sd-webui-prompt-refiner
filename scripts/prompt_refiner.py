@@ -43,7 +43,7 @@ from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRe
 from prompt_refiner_lib.preferences import SettingsStore  # noqa: E402
 from prompt_refiner_lib.sampling import SAMPLING_DEFAULTS, sampling_kwargs  # noqa: E402
 from prompt_refiner_lib.lm_heads import KNOWN_HEAD_SOURCES, MissingLMHeadError  # noqa: E402
-from prompt_refiner_lib.quantization import PackedLinear, QuantLinear, _FP8_TRITON, _TRITON  # noqa: E402
+from prompt_refiner_lib.quantization import GPTQLinear, PackedLinear, QuantLinear, _FP8_TRITON, _TRITON  # noqa: E402
 
 PRESETS_FILE = EXT_DIR / "presets.json"
 SETTINGS_FILE = EXT_DIR / "settings.json"
@@ -660,6 +660,10 @@ def _describe(model, device, w8a8_prefill=False, forge_managed=False):
     s = f"{placement}, first weight {str(p.dtype).replace('torch.', '')}, attention: {attention}"
     nq = getattr(model, "_pr_quant_layers", 0)
     if nq:
+        gptq = [layer for layer in model.modules() if isinstance(layer, GPTQLinear)]
+        if gptq:
+            fast = sum(layer.use_triton and layer.packed.is_cuda for layer in gptq)
+            s += f", GPTQ INT4 Triton GEMV: {fast}/{len(gptq)} layers"
         for kind in ("convrot_w4a4", "nvfp4"):
             paths = {getattr(module, "_last_path", "not used yet") for module in model.modules()
                      if isinstance(module, PackedLinear) and module.kind == kind}
@@ -716,7 +720,7 @@ def run_refine(
     max_new_tokens, seed, device_choice, dtype_choice, rope_choice, keep_loaded, free_vram, empty_think,
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
-    w8a8_prefill=False, use_forge_encoder=False, host_embeddings=False,
+    w8a8_prefill=False, use_forge_encoder=False, host_embeddings=False, decode_mode="Auto",
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -852,11 +856,18 @@ def run_refine(
             streamer = _TokenStreamer(q)
             gen_kwargs["streamer"] = streamer
             gen_kwargs["stopping_criteria"] = StoppingCriteriaList([_StopFlag()])
+            decoder = "Transformers"
+
             def worker():
                 """Generate tokens in inference mode and forward errors and completion to the UI."""
+                nonlocal decoder
                 try:
                     with torch.inference_mode():
-                        model.generate(**enc, **gen_kwargs)
+                        if model_family == "Qwen3.5" and not use_forge_encoder:
+                            from prompt_refiner_lib.decode import generate
+                            decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode)
+                        else:
+                            model.generate(**enc, **gen_kwargs)
                 except BaseException as e:  # reported in the UI thread
                     errors.append(e)
                 finally:
@@ -908,10 +919,13 @@ def run_refine(
                 steady = (f" Steady-state: {sr:.1f} tok/s (after warm-up; the first 8 tokens took "
                           f"{streamer.t_warm - streamer.t_first:.1f}s).")
             limit_note = ""
+            if (model_family == "Qwen3.5" and not use_forge_encoder
+                    and model.model.embed_tokens.weight.device.type == "cpu" and device_type == "cuda"):
+                limit_note = " RAM embeddings disable CUDA graphs and MTP."
             if n >= max_new_tokens and not _STOP.is_set():
-                limit_note = " Token limit reached - raise 'Max new tokens' (thinking models often need 2000+)."
+                limit_note += " Token limit reached - raise 'Max new tokens' (thinking models often need 2000+)."
             status = (f"{thinking_note}Done{stopped}.{limit_note}{steady} {n} tokens in {t_gen:.1f}s ({rate:.1f} tok/s), prompt processing {t_first:.1f}s, "
-                      f"model load {t_load:.1f}s, seed {seed}.\n{details}; "
+                      f"model load {t_load:.1f}s, seed {seed}.\n{details}; decoder: {decoder}; "
                       f"{_describe(model, device, w8a8_prefill, forge_managed=use_forge_encoder)}")
             if use_forge_encoder:
                 release_run()
@@ -1274,12 +1288,22 @@ def on_ui_tabs():
                 value=False, label="Keep input embeddings in system RAM",
                 info="Saves VRAM when loading an encoder with a separate output head on CUDA.",
             )
+            ram_warning = gr.Markdown(
+                "**Qwen3.5:** Keeping input embeddings in RAM disables CUDA graphs and MTP "
+                "on models with a separate output head. Turn this option off to use CUDA graphs.",
+                visible=False,
+            )
             with gr.Row():
-                keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)")
+                keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)",
+                                     info="For Qwen3.5 GPTQ INT4, also converts separate BF16/FP16 embeddings and output head to INT8 on load. This can change generated text.")
                 compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
             w8a8 = gr.Checkbox(
                 value=False, label="Use INT8 arithmetic for prompt processing (experimental)",
                 info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
+            )
+            decode_mode = gr.Dropdown(
+                label="Qwen3.5 decoder", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
+                info="Auto uses CUDA graphs for supported GPU-resident models. MTP needs extra VRAM and matching draft weights. Transformers uses the original decoder.",
             )
 
         with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:
@@ -1322,7 +1346,7 @@ def on_ui_tabs():
             "family": family, "tokenizer_directory": tokenizer_override,
             "device": device, "dtype": dtype, "rope": rope,
             "keep_loaded": keep_loaded, "free_vram": free_vram,
-            "host_embeddings": host_embeddings,
+            "host_embeddings": host_embeddings, "qwen35_decoder": decode_mode,
             "keep_quantized": keep_q, "compress": compress, "w8a8_prefill": w8a8,
             "lm_head": lm_choice, "lm_head_int8": lm_int8, "lm_head_repo": lm_repo,
         }
@@ -1339,6 +1363,9 @@ def on_ui_tabs():
         settings = SettingsStore(SETTINGS_FILE, {key: control.value for key, control in controls.items()}, choices, ranges)
         for key, control in controls.items():
             control.value = settings.values[key]
+        ram_warning.visible = bool(host_embeddings.value)
+        host_embeddings.change(lambda enabled: gr.update(visible=enabled), inputs=[host_embeddings],
+                               outputs=[ram_warning], queue=False, show_progress="hidden")
         forge_visible = backend.value == "Forge"
         for control in (forge_controls, empty_think, presence, seed, lm_head_controls):
             control.visible = forge_visible
@@ -1435,7 +1462,7 @@ def on_ui_tabs():
                     encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
                     max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think,
                     keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
-                    use_forge_encoder, host_embeddings],
+                    use_forge_encoder, host_embeddings, decode_mode],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

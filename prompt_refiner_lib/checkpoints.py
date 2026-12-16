@@ -69,6 +69,37 @@ class SafeCheckpoint:
                             list(json.dumps(config).encode()), dtype=torch.uint8
                         )
             self.keyset = keys | set(self.extra)
+            self.gptq = {}
+            if any(k.endswith("layers.0.linear_attn.in_proj_qkv.qweight") for k in keys):
+                for key in keys:
+                    if not key.endswith(".qweight") or ".layers." not in "." + key:
+                        continue
+                    base = key[:-8]
+                    name = base + ".weight"
+                    if name in keys:
+                        raise ValueError(f"Duplicate packed and dense weights for {base}")
+                    shape = self.file.get_slice(key).get_shape()
+                    if len(shape) != 2:
+                        raise ValueError(f"Invalid GPTQ matrix {key}")
+                    inputs, outputs = shape[0] * 8, shape[1]
+                    groups = inputs // 128
+                    if inputs % 128 or outputs % 8 or not inputs or not outputs:
+                        raise ValueError(f"Unsupported GPTQ INT4 dimensions for {base}")
+                    for suffix, dims, types in (
+                        (".qweight", shape, ("I32",)),
+                        (".qzeros", [groups, outputs // 8], ("I32",)),
+                        (".scales", [groups, outputs], ("F16", "BF16", "F32")),
+                        (".g_idx", [inputs], ("I32",)),
+                    ):
+                        part = base + suffix
+                        if part not in keys:
+                            raise ValueError(f"Missing GPTQ tensor {part}")
+                        view = self.file.get_slice(part)
+                        if view.get_shape() != dims or view.get_dtype() not in types:
+                            raise ValueError(f"Unsupported GPTQ INT4 layout for {part}")
+                        self.keyset.remove(part)
+                    self.gptq[name] = TensorSlice((outputs, inputs), "GPTQ4")
+                    self.keyset.add(name)
             return self
         except Exception:
             self.file.__exit__(None, None, None)
@@ -87,11 +118,15 @@ class SafeCheckpoint:
         return self.info
 
     def get_tensor(self, key):
-        """Return a stored tensor or synthesized quantization metadata."""
+        """Return a stored tensor or synthesized metadata, rejecting implicit GPTQ casts."""
+        if key in self.gptq:
+            raise ValueError(f"GPTQ tensor needs explicit decoding: {key}")
         return self.extra[key] if key in self.extra else self.file.get_tensor(key)
 
     def get_slice(self, key):
-        """Return a lazy slice of a stored tensor."""
+        """Return a lazy slice or the logical dimensions of a packed GPTQ projection."""
+        if key in self.gptq:
+            return self.gptq[key]
         return self.file.get_slice(key)
 
 

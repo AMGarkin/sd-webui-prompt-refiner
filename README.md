@@ -105,7 +105,8 @@ preset, and seed in both modes. **Status** reports tokens per second and
 | Qwen3.5 4B / 9B (dense) | MOSS-Image |
 
 Supported layouts include BF16/FP16/FP32, scaled FP8, INT8/ConvRot, W4A8/W6A8,
-INT4 ConvRot, NVFP4, and selected GGUF quantizations. Compatibility depends on the
+INT4 ConvRot, symmetric Qwen3.5 GPTQ INT4 (sequential groups of 128), NVFP4,
+and selected GGUF quantizations. Compatibility depends on the
 actual model and weight layout. See the [technical reference](docs/TECHNICAL.md)
 for exact formats, setup requirements, and testing coverage. MoE, CLIP, T5/UMT5,
 and other model families are not supported.
@@ -172,9 +173,20 @@ does not replace your choices or automatically import a `generation_config.json`
   room for inference; a small file does not guarantee low memory use or faster output.
   Quantization can reduce memory, but fast kernels vary by GPU and installed backend.
   CPU inference is available. AMD/ROCm is untested.
-- **Keep input embeddings in system RAM** can free about 1.89 GiB of VRAM for
-  Qwen3.5 9B in BF16 or FP16. Enable it under **Advanced model settings** when loading an
-  encoder with a separate output head on CUDA.
+- **Qwen3.5 decoder** under **Advanced model settings** defaults to **Auto**.
+  For standalone models fully on CUDA, it can reuse a CUDA graph across tokens
+  and refinements. The first run includes graph setup. Choose **Transformers**
+  for the original decoder or **MTP (experimental)** to try draft verification
+  with a compatible checkpoint. MTP uses extra VRAM and can be slower.
+  Check **Model details** for the decoder actually used.
+- **Keep supported quantized weights compressed** also keeps compatible Qwen3.5
+  input embeddings in INT8. For the 9B model this saves about 0.95 GiB over BF16.
+  For Qwen3.5 GPTQ INT4, the extension automatically converts separate BF16/FP16
+  input and output tables to INT8 in memory. This can change generated text.
+  The original checkpoint stays unchanged.
+  Leave **Keep input embeddings in system RAM** off to use CUDA graphs and MTP.
+  If memory is still tight, enabling the RAM option moves the input table to the
+  CPU for models with a separate output head and uses the Transformers decoder.
 - **Models unload after refinement by default.** Enable **Keep model loaded** for
   repeated use if you have enough memory. **Model details** shows diagnostics and
   provides a manual unload button. Failed runs always release the refiner's model
