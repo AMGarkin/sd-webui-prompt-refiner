@@ -70,7 +70,8 @@ class SafeCheckpoint:
                         )
             self.keyset = keys | set(self.extra)
             self.gptq = {}
-            if any(k.endswith("layers.0.linear_attn.in_proj_qkv.qweight") for k in keys):
+            if any(k.endswith(("layers.0.linear_attn.in_proj_qkv.qweight",
+                               "layers.0.self_attn.q_proj.qweight")) for k in keys):
                 for key in keys:
                     if not key.endswith(".qweight") or ".layers." not in "." + key:
                         continue

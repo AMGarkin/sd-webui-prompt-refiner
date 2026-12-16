@@ -47,6 +47,40 @@ class GeneratedTokenPresencePenalty:
         return torch.where(seen, scores - self.penalty, scores)
 
 
+class DecodePenalties:
+    """Track seen tokens incrementally for one unpadded sequence during CUDA decoding."""
+
+    def __init__(self, ids, vocab_size, options):
+        """Include prompt IDs only in the repetition mask and start presence at zero."""
+        self.repetition = options["repetition_penalty"]
+        self.seen = None
+        self.cost = None
+        if self.repetition != 1:
+            self.seen = ids.new_zeros((1, vocab_size), dtype=torch.bool)
+            self.seen.scatter_(1, ids, True)
+        processors = options.get("logits_processor", [])
+        if processors:
+            if (len(processors) != 1 or not isinstance(processors[0], GeneratedTokenPresencePenalty)
+                    or processors[0].prompt_length != ids.shape[1]):
+                raise ValueError("Custom logits processors require Transformers")
+            self.penalty = processors[0].penalty
+            self.cost = ids.new_zeros((1, vocab_size), dtype=torch.float32)
+
+    def apply(self, scores):
+        """Apply repetition before presence while preserving the original graph output."""
+        if self.seen is not None:
+            adjusted = torch.where(scores < 0, scores * self.repetition, scores / self.repetition)
+            scores = torch.where(self.seen, adjusted, scores)
+        return scores if self.cost is None else scores - self.cost
+
+    def record(self, token):
+        """Mark just the selected token, including verified MTP tokens once sampled."""
+        if self.seen is not None:
+            self.seen.scatter_(1, token, True)
+        if self.cost is not None:
+            self.cost.scatter_(1, token, self.penalty)
+
+
 def sampling_kwargs(temperature, top_p, top_k, min_p, repetition_penalty,
                     presence_penalty, prompt_length):
     """Make explicit generation options; greedy decoding disables sampling filters.

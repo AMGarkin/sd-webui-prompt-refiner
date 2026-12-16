@@ -1,5 +1,6 @@
 """Run with Forge's Python using python -m unittest test_decode."""
 
+import json
 import unittest
 import tempfile
 from pathlib import Path
@@ -12,7 +13,86 @@ from prompt_refiner_lib.mtp import DraftHead
 from prompt_refiner_lib.checkpoints import is_supported, open_checkpoint
 from prompt_refiner_lib.quantization import GPTQLinear, Int8Embedding, QuantLinear, _hadamard, quantize_table
 from prompt_refiner_lib.qwen35 import Qwen35Config, Qwen35ForCausalLM
-from prompt_refiner_lib.sampling import sampling_kwargs
+from prompt_refiner_lib.sampling import DecodePenalties, sampling_kwargs
+from prompt_refiner_lib.models import build_model
+
+
+class QwenFamilyTests(unittest.TestCase):
+    """Cover the shared decoder, tied tables and packing across standard attention models."""
+
+    def test_penalties(self):
+        """Match Transformers on repeated prompt and output IDs, including negative scores."""
+        from transformers import RepetitionPenaltyLogitsProcessor
+        history = torch.tensor([[1, 2, 1]])
+        options = sampling_kwargs(0.7, 0.8, 20, 0, 1.2, 1.5, 3)
+        penalties = DecodePenalties(history, 8, options)
+        scores = torch.arange(-4, 4).view(1, -1).float()
+        for value in (5, 5, 1, 3, 0):
+            expected = RepetitionPenaltyLogitsProcessor(1.2)(history, scores)
+            expected = options["logits_processor"][0](history, expected)
+            torch.testing.assert_close(penalties.apply(scores), expected)
+            token = torch.tensor([[value]])
+            penalties.record(token)
+            history = torch.cat((history, token), 1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @torch.inference_mode()
+    def test_standard_attention(self):
+        """Compare cached Qwen2 and Qwen3 logits against eager decoding across prompt resets."""
+        from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
+        for config_cls, cls in ((Qwen2Config, Qwen2ForCausalLM), (Qwen3Config, Qwen3ForCausalLM)):
+            config = config_cls(vocab_size=512, hidden_size=128, intermediate_size=256,
+                                num_hidden_layers=2, num_attention_heads=4, head_dim=32,
+                                num_key_value_heads=2, use_sliding_window=False)
+            model = cls(config).eval().cuda()
+            for length in (30, 7):
+                ids = torch.arange(length, device="cuda").view(1, -1)
+                graph, logits = _prepare(model, ids, 32)
+                ref = model(ids)
+                for _ in range(6):
+                    token = logits.argmax(-1, keepdim=True)
+                    logits = graph.run(token)
+                    ref = model(token, past_key_values=ref.past_key_values)
+                    torch.testing.assert_close(logits, ref.logits[:, -1], atol=0.0002, rtol=0.001)
+
+    @torch.inference_mode()
+    def test_packed_families(self):
+        """Load tiny GPTQ checkpoints including biased Qwen2 projections and tied Qwen3 heads."""
+        from safetensors.torch import save_file
+        from transformers import Qwen2Config, Qwen2ForCausalLM, Qwen3Config, Qwen3ForCausalLM
+        for family in ("Qwen3", "Qwen3-VL", "Qwen2.5-VL"):
+            biased = family == "Qwen2.5-VL"
+            config_cls, cls = ((Qwen2Config, Qwen2ForCausalLM) if biased
+                               else (Qwen3Config, Qwen3ForCausalLM))
+            config = config_cls(vocab_size=512, hidden_size=128, intermediate_size=256,
+                                num_hidden_layers=1, num_attention_heads=4, head_dim=32,
+                                num_key_value_heads=2, tie_word_embeddings=not biased)
+            tensors = dict(cls(config).half().state_dict())
+            if not biased:
+                del tensors["lm_head.weight"]
+            base = "model.layers.0.self_attn.q_proj"
+            del tensors[base + ".weight"]
+            tensors[base + ".qweight"] = torch.zeros(16, 128, dtype=torch.int32)
+            tensors[base + ".qzeros"] = torch.full((1, 16), 0x77777777, dtype=torch.int32)
+            tensors[base + ".scales"] = torch.full((1, 128), 0.125)
+            tensors[base + ".g_idx"] = torch.zeros(128, dtype=torch.int32)
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "model.safetensors"
+                save_file(tensors, str(path))
+                path.with_suffix(".config.json").write_text(json.dumps({
+                    "tie_word_embeddings": not biased, "head_dim": 32}))
+                model, _ = build_model(path, torch.float32, "Auto", "cpu", True, False,
+                                       "Auto", family, None)
+                layer = model.get_submodule(base)
+                self.assertIsInstance(layer, GPTQLinear)
+                expected = torch.full((1, 128), -128.)
+                if biased:
+                    expected += tensors[base + ".bias"].float()
+                else:
+                    self.assertIs(model.lm_head, model.model.embed_tokens.projection)
+                torch.testing.assert_close(layer(torch.ones(1, 128)), expected)
+                self.assertTrue(torch.isfinite(model(torch.tensor([[3, 1]])).logits).all())
+                del layer, model
 
 
 def small_model(device):
@@ -142,6 +222,10 @@ class DecodeTests(unittest.TestCase):
                     dense = (dense.view(17, -1, group) @ _hadamard(group, "cpu")).reshape_as(codes)
                 self.assertTrue(torch.equal(table(ids), dense.bfloat16()[ids]))
                 self.assertEqual(table.weight.dtype, torch.int8)
+                self.assertIs(table.weight, table.projection.weight)
+                features = torch.randn(2, 64)
+                torch.testing.assert_close(table.projection(features), features @ dense.t(),
+                                           atol=0.0005, rtol=0.0001)
 
     def test_draft_projection(self):
         """Keep all target rows and share the draft prefix without allocating a second head."""
@@ -263,6 +347,12 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(run(3), result[:3])
         opts["eos_token_id"] = result[0]
         self.assertEqual(run(8), result[:1])
+        opts["eos_token_id"] = None
+        opts.update(stop_strings=["\nIdea:"], tokenizer=object())
+        with patch("transformers.StopStringCriteria") as criterion:
+            criterion.return_value.side_effect = lambda ids, scores: torch.tensor([ids.shape[1] == 22])
+            self.assertEqual(run(8), result[:2])
+        del opts["stop_strings"], opts["tokenizer"]
         with patch.object(model, "generate") as original:
             generate(model, enc, opts, lambda: False, "Transformers")
             with patch("prompt_refiner_lib.decode._prepare", side_effect=RuntimeError("test")):

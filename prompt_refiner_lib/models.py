@@ -696,17 +696,18 @@ def build_model(
                 raise ValueError(
                     f"Weight shape mismatch in {key}: expected {tuple(module.weight.shape)}, got {shape}."
                 )
+            gate = qwen35 and target.endswith((".in_proj_a.weight", ".in_proj_b.weight"))
             if key in getattr(source, "gptq", {}):
                 if not isinstance(module, torch.nn.Linear):
                     raise ValueError(f"Expected a GPTQ linear projection: {key}")
                 packed = GPTQLinear.load(source, key)
                 # Fused DeltaNet reads these small gate matrices directly.
-                if keep_quantized and not target.endswith((".in_proj_a.weight", ".in_proj_b.weight")):
+                if keep_quantized and not gate:
                     replacements[module_name] = packed
                 else:
                     state[target] = packed.dense(dtype).contiguous()
                 return
-            if (qwen35 and keep_quantized and not tied and (gptq or compress)
+            if (keep_quantized and (gptq or compress)
                     and (target == "lm_head.weight" or
                          (target == "model.embed_tokens.weight" and not host_embeddings))
                     and not getattr(source, "is_gguf", False)
@@ -723,7 +724,7 @@ def build_model(
                     replacements[module_name] = Int8Embedding(*table, dtype)
                     converted_tables.append("embeddings")
                 return
-            if (qwen35 and target == "model.embed_tokens.weight" and not tied
+            if (target == "model.embed_tokens.weight"
                     and keep_quantized and not host_embeddings
                     and not getattr(source, "is_gguf", False)
                     and source.get_slice(key).get_dtype() == "I8"):
@@ -761,7 +762,7 @@ def build_model(
                             else:
                                 int4_count += 1
                         return
-                    if quant is None and compress:
+                    if quant is None and compress and not gate:
                         quant = _requantize_rows(
                             _dequantize(
                                 source, source_keys, key, torch.float32, work_device
@@ -855,7 +856,10 @@ def build_model(
         raise ValueError(
             f"Incomplete model load: missing {set(missing) - allowed_missing}, unexpected {unexpected}"
         )
-    if qwen35:
+    shared_table = replacements.get("model.embed_tokens") if tied else None
+    if shared_table is not None:
+        model.lm_head = shared_table.projection
+    elif qwen35:
         model.config.tie_word_embeddings = tied
         if tied:
             model.lm_head = None
@@ -908,6 +912,8 @@ def build_model(
         info += f"; {model._pr_quant_layers} compressed layers ({quant_summary})"
     if int8_embedding:
         info += "; INT8 input embeddings (on-demand)"
+        if tied:
+            info += ", shared INT8 output projection"
     if converted_tables:
         info += "; converted to INT8 on load: " + ", ".join(converted_tables)
     info += f"; output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"

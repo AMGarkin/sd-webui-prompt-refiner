@@ -1,9 +1,55 @@
-"""Reusable CUDA graphs for single-request Qwen3.5 text generation."""
+"""Reusable CUDA graphs for standalone Qwen text generation."""
 
 import torch
 
 from .qwen35 import HybridCache, Qwen35ForCausalLM
 from .quantization import QuantLinear, graph_gemv_buffers
+from .sampling import DecodePenalties
+
+
+def _prompt_cache(past):
+    """Expose the Transformers prefill KV tensors without copying prompt storage."""
+    if isinstance(past, HybridCache):
+        return past
+    source = HybridCache()
+    for index, layer in enumerate(past):
+        source.kv[index] = layer[:2]
+    source.length = source.kv[0][0].shape[2]
+    return source
+
+
+def _full_attention_step(model, token, cache):
+    """Decode Qwen2.5-VL or Qwen3/VL using their own projections, norms and text RoPE."""
+    backbone = model.model
+    x = backbone.embed_tokens(token)
+    cos, sin = (t.index_select(1, cache.position.flatten()) for t in cache.rope)
+    dim = model.config.head_dim
+
+    def rotate(t):
+        """Rotate one token per head using the shared position frequencies."""
+        left, right = t.chunk(2, dim=-1)
+        return t * cos + torch.cat((-right, left), dim=-1) * sin
+
+    for i, layer in enumerate(backbone.layers):
+        attn = layer.self_attn
+        h = layer.input_layernorm(x)
+        q = attn.q_proj(h).view(1, -1, 1, dim)
+        k = attn.k_proj(h).view(1, -1, 1, dim)
+        v = attn.v_proj(h).view(1, -1, 1, dim)
+        if hasattr(attn, "q_norm"):
+            q, k = attn.q_norm(q), attn.k_norm(k)
+        keys, values = cache.kv[i]
+        keys.index_copy_(2, cache.position.flatten(), rotate(k))
+        values.index_copy_(2, cache.position.flatten(), v)
+        # All queries have the same position. Group them by KV head without
+        # expanding either cache to the full number of query heads.
+        grouped = rotate(q).reshape(1, keys.shape[1], -1, dim)
+        out = torch.nn.functional.scaled_dot_product_attention(
+            grouped, keys, values, attn_mask=cache.mask
+        )
+        x = x + attn.o_proj(out.reshape(1, 1, -1))
+        x = x + layer.mlp(layer.post_attention_layernorm(x))
+    return model.lm_head(backbone.norm(x))
 
 
 class StaticCache(HybridCache):
@@ -17,6 +63,9 @@ class StaticCache(HybridCache):
         self.capacity = capacity
         self.slots = torch.arange(capacity, device=device)
         self.position = self.slots[:1].clone().view(1, 1)
+        if not isinstance(model, Qwen35ForCausalLM):
+            # Keep Transformers' rotary frequency matmul outside graph capture.
+            self.rope = model.model.rotary_emb(source.kv[0][0], self.slots[None, :])
         for i, pair in source.kv.items():
             self.kv[i] = tuple(t.new_zeros((*t.shape[:2], capacity, t.shape[3])) for t in pair)
         self.conv = {i: torch.empty_like(t, memory_format=torch.contiguous_format)
@@ -146,13 +195,17 @@ class DecodeGraph:
                 tokens = torch.cat((tokens, self.guess), dim=1)
                 positions = positions + cache.slots[:2]
             cache.mask = torch.le(cache.slots, positions.view(-1, 1), out=mask)
-            result = model(tokens, position_ids=positions, past_key_values=cache,
-                           output_hidden_states=self.draft is not None)
+            if isinstance(model, Qwen35ForCausalLM):
+                result = model(tokens, position_ids=positions, past_key_values=cache,
+                               output_hidden_states=self.draft is not None)
+                logits = result.logits
+            else:
+                logits = _full_attention_step(model, tokens, cache)
             if self.draft is not None:
                 self.states.copy_(result.hidden_states[0])
             else:
                 cache.position.add_(1)
-            self.logits.copy_(result.logits[0])
+            self.logits.copy_(logits[0])
 
         self.buffers = {} if torch.cuda.get_allocator_backend() == "cudaMallocAsync" else None
         handle = graph_gemv_buffers.set(self.buffers)
@@ -186,13 +239,10 @@ class DecodeGraph:
 
 
 def _processors(options):
-    """Apply the same penalty and sampling order as Transformers generation."""
-    from transformers import (RepetitionPenaltyLogitsProcessor, TemperatureLogitsWarper,
+    """Build the standard sampling filters applied after incremental penalties."""
+    from transformers import (TemperatureLogitsWarper,
                               TopKLogitsWarper, TopPLogitsWarper, MinPLogitsWarper)
     processors = []
-    if options["repetition_penalty"] != 1:
-        processors.append(RepetitionPenaltyLogitsProcessor(options["repetition_penalty"]))
-    processors.extend(options.get("logits_processor", []))
     if options["do_sample"]:
         if options["temperature"] != 1:
             processors.append(TemperatureLogitsWarper(options["temperature"]))
@@ -212,31 +262,34 @@ def _prepare(model, ids, limit, mtp=False):
     if graph is not None and (graph.cache.capacity < needed or (graph.draft is not None) != mtp):
         model._pr_graph = graph = None
     output = model(ids, use_cache=True, logits_to_keep=1, output_hidden_states=mtp)
+    source = _prompt_cache(output.past_key_values)
     hidden = output.hidden_states[0] if mtp else None
     if graph is None:
         paired = [m for m in model.modules() if mtp and isinstance(m, QuantLinear)]
         try:
             for layer in paired:
                 layer.verify_pair = True
-            graph = DecodeGraph(model, output.past_key_values, (needed + 255) // 256 * 256, ids.device, hidden)
+            graph = DecodeGraph(model, source, (needed + 255) // 256 * 256, ids.device, hidden)
         finally:
             for layer in paired:
                 layer.verify_pair = False
         model._pr_graph = graph
-    graph.cache.reset(output.past_key_values)
+    graph.cache.reset(source)
     if graph.draft is not None:
         graph.cache.hidden.copy_(hidden)
     return graph, output.logits[:, -1].float()
 
 
 def generate(model, enc, options, stopping, mode="Auto"):
-    """Stream standalone CUDA Qwen3.5 or use the original generator before any output."""
+    """Stream standalone CUDA Qwen models or fall back before emitting any output."""
     ids = enc["input_ids"]
     limit = options["max_new_tokens"]
-    eligible = (mode != "Transformers" and isinstance(model, Qwen35ForCausalLM)
+    supported = isinstance(model, Qwen35ForCausalLM) or getattr(model, "_pr_profile", {}).get(
+        "family") in ("Qwen3", "Qwen3-VL", "Qwen2.5-VL")
+    eligible = (mode != "Transformers" and supported
                 and ids.is_cuda and ids.shape[0] == 1
                 and 1 < limit and ids.shape[1] + limit <= 8192
-                and "stop_strings" not in options and getattr(model, "_pr_graph_failed", None) != mode
+                and getattr(model, "_pr_graph_failed", None) != mode
                 and all(t.device == ids.device for t in model.parameters())
                 and all(t.device == ids.device for t in model.buffers())
                 and ("attention_mask" not in enc or bool(enc["attention_mask"].all())))
@@ -244,8 +297,13 @@ def generate(model, enc, options, stopping, mode="Auto"):
         try:
             with torch.cuda.device(ids.device):
                 processors = _processors(options)
-                history = ids.new_empty((1, ids.shape[1] + limit))
-                history[:, :ids.shape[1]].copy_(ids)
+                penalties = DecodePenalties(ids, model.config.vocab_size, options)
+                stop_strings = None
+                if options.get("stop_strings"):
+                    from transformers import StopStringCriteria
+                    stop_strings = StopStringCriteria(options["tokenizer"], options["stop_strings"])
+                    history = ids.new_empty((1, ids.shape[1] + limit))
+                    history[:, :ids.shape[1]].copy_(ids)
                 mtp = mode == "MTP (experimental)" and hasattr(model, "_pr_mtp_path")
                 graph, scores = _prepare(model, ids, limit, mtp)
         except (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError) as exc:
@@ -267,11 +325,12 @@ def generate(model, enc, options, stopping, mode="Auto"):
         if stopping():
             break
         end = ids.shape[1] + offset
+        scores = penalties.apply(scores)
         for process in processors:
-            scores = process(history[:, :end], scores)
+            scores = process(ids, scores)
         token = (torch.multinomial(scores.softmax(-1), 1) if options["do_sample"]
                  else scores.argmax(-1, keepdim=True))
-        history[:, end:end + 1].copy_(token)
+        penalties.record(token)
         if verifying:
             pair = torch.cat((token, graph.guess), dim=1).cpu()
             value = pair[:, :1]
@@ -283,6 +342,10 @@ def generate(model, enc, options, stopping, mode="Auto"):
         else:
             value = token.cpu()
         streamer.put(value)
+        if stop_strings is not None:
+            history[:, end:end + 1].copy_(token)
+            if bool(stop_strings(history[:, :end + 1], None).item()):
+                break
         if value.item() in eos or offset + 1 == limit or stopping():
             break
         if verifying and accepted:

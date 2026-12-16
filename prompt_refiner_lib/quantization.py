@@ -337,6 +337,7 @@ class GPTQLinear(torch.nn.Module):
         super().__init__()
         self.register_buffer("packed", packed)
         self.register_buffer("scales", scales)
+        self.register_buffer("bias", None)
         self.in_features = packed.shape[0] * 8
         self.out_features = packed.shape[1]
         self.use_triton = _HAVE_TRITON
@@ -386,28 +387,32 @@ class GPTQLinear(torch.nn.Module):
                 _gptq_gemv[(self.out_features // 32,)](
                     x, self.packed, self.scales, out, self.in_features, self.out_features, BLOCK=32
                 )
-                return out
+                return out if self.bias is None else out + self.bias
             except Exception:
                 if torch.cuda.is_current_stream_capturing():
                     raise
                 self.use_triton = False
-        return torch.nn.functional.linear(x, self.dense(x.dtype))
+        return torch.nn.functional.linear(x, self.dense(x.dtype), self.bias)
 
 
 class Int8Embedding(torch.nn.Module):
-    """Keep an untied input table compressed and decode only requested token rows."""
+    """Decode requested rows and optionally share their storage with the output projection."""
 
     def __init__(self, weight, scale, group_size, dtype):
         """Store INT8 codes, one multiplier per row and optional ConvRot basis."""
         super().__init__()
-        self.register_buffer("weight", weight)
-        self.register_buffer("scale", scale.reshape(-1, 1))
+        self.projection = QuantLinear(weight, scale.flatten(), group_size, autotune_int8=False)
         self.register_buffer("rotation", _hadamard(group_size, "cpu") if group_size else None)
         self.output_dtype = dtype
 
+    @property
+    def weight(self):
+        """Expose the single code buffer shared by lookup and tied output projection."""
+        return self.projection.weight
+
     def forward(self, input_ids):
         """Recover the selected embeddings in FP32 before casting to the compute dtype."""
-        rows = self.weight[input_ids].float() * self.scale[input_ids]
+        rows = self.weight[input_ids].float() * self.projection.scale[input_ids].unsqueeze(-1)
         if self.rotation is not None:
             rows = _undo_rotation(rows, self.rotation)
         return rows.to(self.output_dtype)

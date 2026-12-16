@@ -213,17 +213,22 @@ INT4 ConvRot, and NVFP4 linear weights use the validated storage adapters. The s
 parameters must use a supported dense layout. Vision weights are skipped.
 Standard llama.cpp Qwen3.5 GGUF exports use
 the hybrid mapping described below.
-With **Keep supported quantized weights compressed** enabled, untied Qwen3.5
+
+### Standalone generation across Qwen families
+
+With **Keep supported quantized weights compressed** enabled, Qwen
 safetensors input tables with scalar or per-row INT8 scales stay compressed
 unless the RAM option is enabled. Look for `INT8 input embeddings (on-demand)`
 in Model details. Only requested rows are scaled and optionally unrotated in
-FP32, then cast to the selected compute dtype. Tied tables remain dense because
-the output projection needs the full vocabulary. Dense embeddings and convolution
+FP32, then cast to the selected compute dtype. Tied models share one set of INT8
+codes and scales between embedding lookup and the vocabulary projection. For
+ConvRot, the output projection rotates the activation before multiplication.
+Dense embeddings and convolution
 weights use the selected compute dtype, including when GGUF stores them as FP32.
 FP32 normalization weights are retained where present,
 and recurrent updates still use FP32 with BF16/FP16 activations.
 
-**Qwen3.5 GPTQ INT4** safetensors can store each linear projection as four
+**GPTQ INT4** safetensors can store each linear projection as four
 tensors. The loader expects input-axis INT32 `qweight` words with eight codes
 per word, least significant nibble first, sequential `g_idx` groups of 128,
 floating-point `scales` per group and output, and symmetric `qzeros` packed as
@@ -234,23 +239,28 @@ The loader checks the group indices and zero-point values before generation.
 With **Keep supported quantized weights compressed** enabled, large projections
 stay packed. Single-token CUDA inference uses Triton when available. Prompt
 processing and the portable fallback unpack one projection at a time. Small
-DeltaNet gate projections stay dense for the fused kernel. Separate BF16/FP16
+DeltaNet gate projections stay dense for the fused kernel. BF16/FP16
 embedding and output tables are quantized row by row to INT8 in memory,
 saving approximately 1.89 GiB combined on Qwen3.5 9B. This may change the output.
 The RAM option keeps the input table dense on the CPU and disables graph decoding.
 Disabling compressed storage expands the GPTQ projections and skips automatic
 table conversion, which requires substantially more memory. The original file
 is never modified. The **Also compress** option allows the same table conversion
-for other untied Qwen3.5 safetensors with compressed storage enabled.
+for other Qwen safetensors with compressed storage enabled.
 
-**Qwen3.5 decoder** in **Advanced model settings** controls standalone generation.
+**Text generation engine** in **Advanced model settings** keeps the previous
+Qwen3.5 decoder preference and applies it to all standalone Qwen families.
 
 - **Auto** runs prompt processing eagerly, then replays a CUDA graph with fixed
-  KV storage, convolution history and FP32 recurrent state. Compatible versions
-  of Comfy-Kitchen accelerate DeltaNet. Each new prompt resets the state.
+  KV storage. Qwen3, Qwen3-VL and Qwen2.5-VL reuse the text decoder's rotary
+  frequencies, projections and attention norms. Qwen3.5 also caches convolution
+  history and FP32 recurrent state. Compatible versions of Comfy-Kitchen
+  accelerate DeltaNet. Each new prompt resets the state. Repetition and presence
+  penalties update only the sampled token's entry after each step. Prompt tokens
+  count toward repetition but are excluded from presence.
   Keeping the model loaded also keeps the graph and its workspace. Increasing
   the required context beyond its capacity rebuilds the graph.
-- **MTP (experimental)** loads a single draft layer on demand from compatible
+- **MTP (experimental)** loads a single draft layer on demand from compatible Qwen3.5
   safetensors containing `mtp.fc.weight` and their own output head. It needs
   fused DeltaNet. The main model verifies two positions together. The second
   result is used only when the sampled token matches the draft. Model details
@@ -271,6 +281,8 @@ prompt time includes graph capture and kernel warm-up. Floating-point difference
 can change sampled text and output length even with a fixed seed.
 Run `python -m unittest -v test_decode` in the Forge environment for small-model
 regression tests. CUDA tests skip when no GPU is available.
+
+### Qwen3.5 checkpoint files
 
 The official `OpenMOSS-Team/MOSS-Image-SFT/text_encoder` index contains four
 safetensors shards with the `language_model.` prefix and no `lm_head` tensor.

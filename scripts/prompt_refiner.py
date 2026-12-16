@@ -863,7 +863,7 @@ def run_refine(
                 nonlocal decoder
                 try:
                     with torch.inference_mode():
-                        if model_family == "Qwen3.5" and not use_forge_encoder:
+                        if not use_forge_encoder:
                             from prompt_refiner_lib.decode import generate
                             decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode)
                         else:
@@ -919,7 +919,7 @@ def run_refine(
                 steady = (f" Steady-state: {sr:.1f} tok/s (after warm-up; the first 8 tokens took "
                           f"{streamer.t_warm - streamer.t_first:.1f}s).")
             limit_note = ""
-            if (model_family == "Qwen3.5" and not use_forge_encoder
+            if (not use_forge_encoder
                     and model.model.embed_tokens.weight.device.type == "cpu" and device_type == "cuda"):
                 limit_note = " RAM embeddings disable CUDA graphs and MTP."
             if n >= max_new_tokens and not _STOP.is_set():
@@ -1289,21 +1289,21 @@ def on_ui_tabs():
                 info="Saves VRAM when loading an encoder with a separate output head on CUDA.",
             )
             ram_warning = gr.Markdown(
-                "**Qwen3.5:** Keeping input embeddings in RAM disables CUDA graphs and MTP "
+                "Keeping input embeddings in RAM disables CUDA graphs and MTP "
                 "on models with a separate output head. Turn this option off to use CUDA graphs.",
                 visible=False,
             )
             with gr.Row():
                 keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)",
-                                     info="For Qwen3.5 GPTQ INT4, also converts separate BF16/FP16 embeddings and output head to INT8 on load. This can change generated text.")
+                                     info="For GPTQ INT4, also converts BF16/FP16 embeddings and output head to INT8 on load. This can change generated text.")
                 compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
             w8a8 = gr.Checkbox(
                 value=False, label="Use INT8 arithmetic for prompt processing (experimental)",
                 info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
             )
             decode_mode = gr.Dropdown(
-                label="Qwen3.5 decoder", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
-                info="Auto uses CUDA graphs for supported GPU-resident models. MTP needs extra VRAM and matching draft weights. Transformers uses the original decoder.",
+                label="Text generation engine", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
+                info="Auto uses CUDA graphs for standalone Qwen models on GPU. MTP needs Qwen3.5 draft weights and extra VRAM. Other models use Auto when MTP is selected. Transformers uses the original decoder.",
             )
 
         with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:
