@@ -24,7 +24,9 @@ import threading
 import tempfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import lru_cache
 from pathlib import Path
 
 import gradio as gr
@@ -456,6 +458,12 @@ def build_model(path, dtype, rope_choice, work_device="cpu", keep_quantized=True
 _STATE = {"key": None, "model": None, "tokenizer": None, "info": ""}
 
 
+@lru_cache(maxsize=1)
+def _cached_tokenizer(directory, family, vocab_size, files):
+    """Reuse one CPU tokenizer until its files, family or vocabulary change."""
+    return models.load_tokenizer(directory, {"family": family, "vocab_size": vocab_size})
+
+
 def unload_model():
     """Clear cached model references and release unused CPU and CUDA memory."""
     _STATE.update(key=None, model=None, tokenizer=None, info="")
@@ -499,29 +507,37 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
         """Return a file identity and change markers for cache invalidation."""
         return (str(p), p.stat().st_mtime_ns, p.stat().st_size) if p.is_file() else (str(p), None, None)
     watched = [path, path.with_suffix(".config.json"), path.parent / "config.json"]
-    watched.extend(sorted(tokenizer_dir.glob("*")))
+    tokenizer_files = tuple(stamp(p) for p in sorted(tokenizer_dir.glob("*")))
     watched.extend(sorted(LM_HEAD_DIR.glob("*.safetensors")))
-    key = (tuple(stamp(p) for p in watched), device, str(dtype), rope_choice, bool(keep_q),
+    key = (tuple(stamp(p) for p in watched), tokenizer_files, device, str(dtype), rope_choice, bool(keep_q),
            bool(compress), lm_choice, family, str(tokenizer_dir), host_embeddings)
 
     if _STATE["key"] == key and _STATE["model"] is not None:
         return _STATE["model"], _STATE["tokenizer"], device
 
-    unload_model()
+    if _STATE["model"] is not None:
+        unload_model()
     if device == "cuda" and free_vram:
         _free_forge_vram()
 
-    tokenizer = models.load_tokenizer(tokenizer_dir, resolved)
-    model, info = build_model(
-        path, dtype, rope_choice, device, keep_q, compress, lm_choice, family,
-        host_embeddings=host_embeddings,
-    )
+    # Tokenizer parsing is CPU-only and independent of checkpoint materialization.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="refiner-tokenizer") as pool:
+        pending = pool.submit(_cached_tokenizer, tokenizer_dir, resolved["family"],
+                              resolved["vocab_size"], tokenizer_files)
+        model, info = build_model(
+            path, dtype, rope_choice, device, keep_q, compress, lm_choice, family,
+            host_embeddings=host_embeddings,
+        )
+        model.to(device, non_blocking=device == "cuda")  # Keep rotary buffers in FP32.
+        if device == "cuda":
+            # Finish queued copies before the generation worker takes ownership.
+            torch.cuda.current_stream().synchronize()
+        tokenizer = pending.result()
     try:
         tokenizer_display = os.path.relpath(tokenizer_dir, script_path)
     except ValueError:  # Windows cannot make paths relative across drives.
         tokenizer_display = str(tokenizer_dir)
     info += f"; tokenizer: {tokenizer_display}"
-    model.to(device)  # no dtype argument on purpose: keeps rotary buffers in fp32
 
     _STATE.update(key=key, model=model, tokenizer=tokenizer, info=info)
     return model, tokenizer, device
@@ -1473,6 +1489,7 @@ def on_ui_tabs():
             """Release the selected backend's model on demand."""
             with _RUN_LOCK:
                 if selected != "LM Studio":
+                    _cached_tokenizer.cache_clear()
                     return unload_model(), ""
                 if not model or not model.strip():
                     return "Select an LM Studio model first.", ""

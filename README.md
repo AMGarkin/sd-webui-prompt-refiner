@@ -111,6 +111,48 @@ actual model and weight layout. See the [technical reference](docs/TECHNICAL.md)
 for exact formats, setup requirements, and testing coverage. MoE, CLIP, T5/UMT5,
 and other model families are not supported.
 
+## RTX 4060 benchmarks
+
+### Loading and first prompt
+
+The table compares the previous version (`d04b103`) with the optimized loader
+on an RTX 4060 8 GB. Each cell shows **before → after**, in seconds.
+
+| Encoder | First load | First prompt | Reload | Prompt after reload |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen2.5-VL 7B GPTQ INT4 | 7.62 → 6.31 | 1.12 → 0.32 | 2.98 → 2.33 | 1.01 → 0.21 |
+| Qwen3 4B Heretic FP8 | 5.82 → 5.32 | 0.27 → 0.25 | 2.29 → 1.70 | 0.16 → 0.17 |
+| Qwen3-VL 4B INT8 ConvRot | 5.22 → 4.85 | 0.49 → 0.30 | 2.13 → 1.65 | 0.24 → 0.20 |
+| Qwen3.5 9B GPTQ INT4 | 5.00 → 7.00 | 1.85 → 1.03 | 5.03 → 3.47 | 1.20 → 0.25 |
+
+These are single observations from a standalone Python benchmark in Forge Neo's
+environment. Each model processed the same short fox prompt in BF16 with a
+2,048-token limit, CUDA graphs enabled and MTP off. Prompt time includes prefill and CUDA
+graph preparation through the first logits. The benchmark unloaded the model
+between runs. It did not flush the OS file cache or Triton cache. First loads
+varied considerably, especially for 9B. All four models reloaded faster and
+produced the same first 12 greedy tokens as before on this prompt.
+
+### Generation speed in Forge
+
+These are individual Forge Neo runs on an NVIDIA GeForce RTX 4060 with 8 GB
+of VRAM, using the standalone CUDA graph decoder without MTP. The measurements
+below predate the loading and prompt processing optimizations. Each run loaded
+the model again. Prompts, seeds and output lengths varied across runs.
+
+| Encoder | Model load | Prompt processing | Output tokens | Steady-state tok/s | Peak PyTorch allocation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5-VL 7B Instruct GPTQ INT4, first run | 4.3 s | 2.4 s | 127 | 40.0 | 4.88 GB |
+| Qwen2.5-VL 7B Instruct GPTQ INT4, second run | 4.7 s | 1.2 s | 145 | 40.0 | 4.88 GB |
+| Qwen3 4B Heretic FP8 E4M3FN | 6.0 s | 5.9 s | 134 | 38.1 | 5.09 GB |
+| Qwen3-VL 4B INT8 ConvRot | 5.9 s | 0.6 s | 175 | 39.0 | 4.45 GB |
+| Qwen3.5 9B GPTQ INT4 | 12.5 s | 1.4 s | 151 | 37.4 | 5.97 GB |
+
+Prompt processing measures time to the first token after loading, including
+any kernel compilation and graph setup. Steady-state speed excludes the first
+eight output tokens. Peak allocation covers the PyTorch process. Disk speed,
+file caching and other GPU workloads can significantly affect these numbers.
+
 ## Sampling recommendations
 
 The default targets **Qwen3-VL 4B Instruct / Krea 2**: preserve the idea's explicit

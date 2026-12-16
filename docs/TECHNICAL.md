@@ -136,7 +136,10 @@ saved only through **Save preset**. Delete `settings.json` while Forge is stoppe
 to reset preferences.
 
 The model is unloaded after each run by default. **Keep model loaded** avoids
-reloading at the cost of occupied memory. **Unload model** releases it manually.
+reloading at the cost of occupied memory. The standalone loader prepares the
+tokenizer alongside the weights and retains one CPU tokenizer across automatic
+model unloads. A change to its directory, file sizes or timestamps, family or
+vocabulary size invalidates the cache. **Unload model** manually releases both.
 After a loading or generation error, the refiner always unloads, including when
 **Keep model loaded** is enabled. It stops and joins any active generation worker,
 releases input/model references, and clears failed traceback frames before garbage
@@ -238,7 +241,10 @@ The loader checks the group indices and zero-point values before generation.
 
 With **Keep supported quantized weights compressed** enabled, large projections
 stay packed. Single-token CUDA inference uses Triton when available. Prompt
-processing and the portable fallback unpack one projection at a time. Small
+processing and the portable fallback unpack one projection at a time. On CUDA,
+Triton combines unpacking and scaling for BF16/FP16 prefill. The portable path
+uses bounded chunks. On Ada GPUs, single-token INT8/FP8 projections use a fixed
+Triton tile to avoid benchmarking multiple configurations at startup. Small
 DeltaNet gate projections stay dense for the fused kernel. BF16/FP16
 embedding and output tables are quantized row by row to INT8 in memory,
 saving approximately 1.89 GiB combined on Qwen3.5 9B. This may change the output.
@@ -279,8 +285,6 @@ and output limit. Enable **Keep model loaded**, run each mode twice and compare
 the second run's steady-state tokens per second and total time. The first run's
 prompt time includes graph capture and kernel warm-up. Floating-point differences
 can change sampled text and output length even with a fixed seed.
-Run `python -m unittest -v test_decode` in the Forge environment for small-model
-regression tests. CUDA tests skip when no GPU is available.
 
 ### Qwen3.5 checkpoint files
 

@@ -181,12 +181,12 @@ def _requantize_rows(w, work_device):
 
 
 def quantize_table(weight, device):
-    """Convert large vocabulary matrices in bounded chunks without a full FP32 copy."""
-    codes = torch.empty_like(weight, device="cpu", dtype=torch.int8)
-    scales = torch.empty(weight.shape[0], dtype=torch.float32, device="cpu")
+    """Convert vocabulary rows directly on the destination without a full FP32 copy."""
+    codes = torch.empty_like(weight, device=device, dtype=torch.int8)
+    scales = torch.empty(weight.shape[0], dtype=torch.float32, device=device)
     for start in range(0, len(weight), 4096):
         rows = slice(start, start + 4096)
-        q, s, _ = _requantize_rows(weight[rows], device)
+        q, s, _ = _requantize_rows(weight[rows].to(device, non_blocking=True), device)
         codes[rows].copy_(q)
         scales[rows].copy_(s)
     return codes, scales, 0
@@ -214,11 +214,13 @@ def _dequantize(f, keyset, key, dtype, work_device="cpu"):
     w = f.get_tensor(key)
     _validate_layout(info, w, key)
     scale, block = _scale(f, keyset, key, w)
+    group = _rotation(info, w.shape[1]) if w.ndim == 2 else 0
+    if scale is None and not group and w.dtype in (torch.float32, torch.float16, torch.bfloat16):
+        return w.to(device=work_device, dtype=dtype, non_blocking=True)
     w = w.to(device=work_device, dtype=torch.float32)
     if scale is not None:
         scale = scale.to(work_device)
         w = w * (_expand_block_scale(scale, *w.shape) if block else scale)
-    group = _rotation(info, w.shape[1]) if w.ndim == 2 else 0
     if group:
         w = _undo_rotation(w, _hadamard(group, w.device))
     return w.to(dtype)
@@ -301,6 +303,18 @@ try:
     _gemv_quant_autotuned = _autotune()(_gemv_quant_kernel)
 
     @triton.jit
+    def _gptq_unpack(packed, scales, dense, N, BLOCK: tl.constexpr):
+        """Expand eight input rows per word and apply their shared scale in one pass."""
+        word = tl.program_id(0)
+        col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        bits = tl.load(packed + word * N + col, mask=col < N, other=0)
+        scale = tl.load(scales + (word // 16) * N + col, mask=col < N, other=0).to(tl.float32)
+        row = tl.arange(0, 8)
+        values = ((bits[None, :] >> (row[:, None] * 4)) & 15) - 8
+        indices = (word * 8 + row[:, None]) * N + col[None, :]
+        tl.store(dense + indices, values.to(tl.float32) * scale[None, :], mask=col[None, :] < N)
+
+    @triton.jit
     def _gptq_gemv(x, packed, scales, y, K, N, BLOCK: tl.constexpr):
         """Multiply one vector by symmetric INT4 columns, accumulating groups in FP32."""
         col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -341,6 +355,7 @@ class GPTQLinear(torch.nn.Module):
         self.in_features = packed.shape[0] * 8
         self.out_features = packed.shape[1]
         self.use_triton = _HAVE_TRITON
+        self.triton_prefill = _HAVE_TRITON
 
     @classmethod
     def load(cls, source, key):
@@ -359,8 +374,19 @@ class GPTQLinear(torch.nn.Module):
         return cls(source.get_tensor(base + ".qweight"), scales)
 
     def dense(self, dtype):
-        """Expand one projection in bounded chunks for prefill or portable inference."""
+        """Expand a projection in one CUDA pass or bounded portable chunks."""
         weight = self.scales.new_empty((self.in_features, self.out_features), dtype=dtype)
+        if self.triton_prefill and weight.is_cuda and dtype in (torch.float16, torch.bfloat16):
+            try:
+                grid = (self.in_features // 8, triton.cdiv(self.out_features, 256))
+                _gptq_unpack[grid](self.packed, self.scales, weight, self.out_features, BLOCK=256)
+                return weight.t()
+            except torch.OutOfMemoryError:
+                raise
+            except Exception:
+                if torch.cuda.is_current_stream_capturing():
+                    raise
+                self.triton_prefill = False
         shifts = torch.arange(0, 32, 4, device=weight.device, dtype=torch.int32)
         for start in range(0, len(self.scales), 8):
             words = self.packed[start * 16:(start + 8) * 16]
@@ -469,8 +495,10 @@ class QuantLinear(torch.nn.Module):
             args = (x2, self.weight, self.scale, y, self.out_features, self.in_features)
             if x2.shape[0] == 2:
                 _gemv_quant_kernel[grid](*args, BLOCK_N=4, BLOCK_K=256, num_warps=4, PAIR=True)
-            elif self.weight.dtype == torch.int8 and not self.autotune_int8:
-                # The large Qwen3.5 vocabulary projection runs before the first token.
+            elif ((self.weight.dtype == torch.int8 and not self.autotune_int8)
+                  or torch.cuda.get_device_capability(x2.device) == (8, 9)):
+                # On Ada, a single tile performs close to the tuned configurations
+                # without benchmarking every projection shape before the first reply.
                 _gemv_quant_kernel[grid](*args, BLOCK_N=8, BLOCK_K=512, num_warps=4)
             else:
                 _gemv_quant_autotuned[grid](*args)
