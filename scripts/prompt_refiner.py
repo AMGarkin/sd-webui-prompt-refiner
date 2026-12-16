@@ -695,14 +695,23 @@ def _describe(model, device, w8a8_prefill=False, forge_managed=False):
             kernel = {True: "Triton (verified)", False: "PyTorch fallback", None: "not verified / PyTorch fallback"}[state["state"]]
             s += f", {str(dtype).replace('torch.', '')} GEMV: {kernel}"
         if getattr(model, "_pr_gguf_layers", 0):
-            s += ", GGUF: per-layer dequantization + PyTorch linear"
+            from prompt_refiner_lib.quantization import GGUFLinear
+            packed = [m for m in model.modules() if isinstance(m, GGUFLinear)]
+            fast = sum(bool(m.fast) for m in packed)
+            if fast:
+                s += f", GGUF Triton: {fast}/{len(packed)} modules"
+            else:
+                s += ", GGUF: per-layer dequantization + PyTorch linear"
         fp8_used = sum(isinstance(module, QuantLinear) and module.fp8_prefill_used for module in model.modules())
         if fp8_used:
             s += f", FP8 prefill: {fp8_used} layers used"
     if w8a8_prefill:
         used = sum(isinstance(module, QuantLinear) and module.w8a8_used for module in model.modules())
         s += f", W8A8 prefill: {used} layers used" if used else ", W8A8 prefill: enabled, not used"
-    if not forge_managed:
+    if forge_managed:
+        s += f", {getattr(model, '_pr_route', 'Forge managed execution')}"
+        s += f", CPU parameters: {sum(p.device.type == 'cpu' for p in params)}/{len(params)}"
+    else:
         storage = _model_storage_bytes(model)
         s += f", loaded weights/buffers {sum(storage.values()) / 1e9:.2f} GB"
         if device.type == "cuda":
@@ -879,11 +888,8 @@ def run_refine(
                 nonlocal decoder
                 try:
                     with torch.inference_mode():
-                        if not use_forge_encoder:
-                            from prompt_refiner_lib.decode import generate
-                            decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode)
-                        else:
-                            model.generate(**enc, **gen_kwargs)
+                        from prompt_refiner_lib.decode import generate
+                        decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode)
                 except BaseException as e:  # reported in the UI thread
                     errors.append(e)
                 finally:
@@ -1319,7 +1325,7 @@ def on_ui_tabs():
             )
             decode_mode = gr.Dropdown(
                 label="Text generation engine", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
-                info="Auto uses CUDA graphs for standalone Qwen models on GPU. MTP needs Qwen3.5 draft weights and extra VRAM. Other models use Auto when MTP is selected. Transformers uses the original decoder.",
+                info="Auto uses CUDA graphs for compatible GPU-resident Qwen models, including active Forge encoders. MTP needs standalone Qwen3.5 draft weights and extra VRAM. Other models use Auto when MTP is selected. Transformers uses the original decoder.",
             )
 
         with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:

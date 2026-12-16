@@ -1033,16 +1033,84 @@ class GGUFLinear(torch.nn.Module):
         self.register_buffer("input_permutation", input_permutation, persistent=False)
         self.out_features, self.in_features = weight.shape
         self.register_buffer("bias", None, persistent=False)
+        self.fast = None
+
+    def prepare(self, dtype):
+        """Compile and compare a sample against Neo before allowing graph capture."""
+        if self.fast is None:
+            from .gguf_kernels import layout, project
+            from backend.operations_gguf import dequantize_tensor
+
+            w = self.weight
+            self.fast = False
+            kind = layout(w)
+            if not (kind and w.is_cuda and dtype in (torch.float16, torch.bfloat16)):
+                return False
+            try:
+                count = min(self.out_features, 16)
+                sample = w.copy_with_data(w.data[:count * (w.data.size(0) // self.out_features)])
+                sample.real_shape = torch.Size((count, self.in_features))
+                x = torch.linspace(-1, 1, self.in_features, device=w.device, dtype=dtype)
+                ref = dequantize_tensor(sample).to(dtype)
+                actual = project(sample, x, kind)
+                if torch.allclose(actual, ref @ x, rtol=0.02, atol=0.005):
+                    self.fast = kind
+            except Exception as exc:
+                print(f"[Prompt Refiner] GGUF GEMV disabled: {exc}")
+        return bool(self.fast)
 
     def forward(self, x):
-        """Permute inputs if needed and project with decoded GGUF weights."""
+        """Project with decoded GGUF weights, limiting temporary storage for large heads."""
         from backend.operations_gguf import dequantize_tensor
 
         if self.input_permutation is not None:
             x = x.index_select(-1, self.input_permutation)
+        if (x.is_cuda and x.device == self.weight.device and x.numel() == self.in_features
+                and self.prepare(x.dtype)):
+            from .gguf_kernels import project
+            out = project(self.weight, x, self.fast)
+            return out if self.bias is None else out + self.bias
+        # A Qwen3.5 9B vocabulary projection alone expands to ~2 GiB,
+        # before the unpacker's temporaries. Slice Neo's baked block rows.
+        if (x.is_cuda and self.out_features > 32768 and getattr(self.weight, "baked", False)
+                and hasattr(self.weight, "copy_with_data")
+                and self.weight.data.ndim == 2
+                and self.weight.data.size(0) % self.out_features == 0):
+            blocks = self.weight.data.size(0) // self.out_features
+            parts = []
+            for start, data in enumerate(self.weight.data.split(4096 * blocks)):
+                chunk = self.weight.copy_with_data(data)
+                chunk.real_shape = torch.Size((data.size(0) // blocks, self.in_features))
+                bias = None if self.bias is None else self.bias[start * 4096:(start + 1) * 4096]
+                parts.append(torch.nn.functional.linear(
+                    x, dequantize_tensor(chunk, input=x).as_subclass(torch.Tensor).to(x.dtype), bias
+                ))
+            return torch.cat(parts, dim=-1)
         weight = (
             dequantize_tensor(self.weight, input=x)
             .as_subclass(torch.Tensor)
             .to(x.dtype)
         )
         return torch.nn.functional.linear(x, weight, self.bias)
+
+
+class GGUFEmbedding(torch.nn.Module):
+    """Keep only baked rows on device, sharing them with tied output projections."""
+
+    def __init__(self, weight, dtype):
+        """Wrap the baked table without allocating a dense copy."""
+        super().__init__()
+        self.projection = GGUFLinear(weight)
+        self.dtype = dtype
+
+    @property
+    def weight(self):
+        """Expose the table for model device checks."""
+        return self.projection.weight
+
+    def forward(self, ids):
+        """Gather and decode just the requested tokens."""
+        from .gguf_kernels import project
+        if ids.device != self.weight.device or ids.dtype not in (torch.long, torch.int32):
+            raise ValueError("Packed embedding IDs must be integer indices on the weight device")
+        return project(self.weight, ids, self.projection.fast, self.dtype)

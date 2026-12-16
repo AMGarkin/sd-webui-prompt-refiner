@@ -15,6 +15,7 @@ from .checkpoints import open_checkpoint, read_config
 from .lm_heads import MissingLMHeadError
 from .quantization import (
     GGUFLinear,
+    GGUFEmbedding,
     GPTQLinear,
     quantize_table,
     Int8Embedding,
@@ -697,6 +698,21 @@ def build_model(
                     f"Weight shape mismatch in {key}: expected {tuple(module.weight.shape)}, got {shape}."
                 )
             gate = qwen35 and target.endswith((".in_proj_a.weight", ".in_proj_b.weight"))
+            if (target == "model.embed_tokens.weight" and keep_quantized and not host_embeddings
+                    and getattr(source, "is_gguf", False) and torch.device(work_device).type == "cuda"):
+                packed = source.packed(key, dtype)
+                if packed is not None:
+                    table = GGUFEmbedding(packed.to(work_device), dtype)
+                    if table.projection.prepare(dtype):
+                        try:
+                            table(torch.zeros((1, 1), dtype=torch.long, device=work_device))
+                        except Exception as exc:
+                            print(f"[Prompt Refiner] GGUF embedding fallback: {exc}")
+                        else:
+                            replacements[module_name] = table
+                            gguf_count += 1
+                            return
+                    del table
             if key in getattr(source, "gptq", {}):
                 if not isinstance(module, torch.nn.Linear):
                     raise ValueError(f"Expected a GPTQ linear projection: {key}")
@@ -734,13 +750,14 @@ def build_model(
                     return
             if isinstance(module, torch.nn.Linear) and keep_quantized:
                 if getattr(source, "is_gguf", False):
-                    packed = source.packed(key, dtype)
+                    # The fused DeltaNet step consumes the two small gate weights directly.
+                    packed = None if gate else source.packed(key, dtype)
                     if packed is not None:
                         permutation = getattr(source, "input_permutations", {}).get(key)
                         replacements[module_name] = GGUFLinear(packed, permutation)
                         gguf_count += 1
                         return
-                    if compress:
+                    if compress and not gate:
                         quant = _requantize_rows(source.get_tensor(key), work_device)
                         replacements[module_name] = QuantLinear(
                             *quant, autotune_int8=autotune_int8
@@ -881,6 +898,7 @@ def build_model(
     int8_embedding = isinstance(model.model.embed_tokens, Int8Embedding)
     model._pr_quant_layers = len(replacements) - int(int8_embedding)
     model._pr_gguf_layers, model._pr_w4_layers = gguf_count, w4_count
+    model._pr_gguf_dtype = dtype
     model._pr_w6_layers, model._pr_int4_layers, model._pr_nvfp4_layers = (
         w6_count,
         int4_count,
@@ -914,6 +932,8 @@ def build_model(
         info += "; INT8 input embeddings (on-demand)"
         if tied:
             info += ", shared INT8 output projection"
+    if isinstance(model.model.embed_tokens, GGUFEmbedding):
+        info += "; packed GGUF input embeddings (on-demand)"
     if converted_tables:
         info += "; converted to INT8 on load: " + ", ".join(converted_tables)
     info += f"; output head: {Path(sidecar).name if sidecar else ('tied embeddings' if tied else 'checkpoint')}"

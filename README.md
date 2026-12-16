@@ -89,7 +89,9 @@ Anima's standard Qwen3 0.6B Base file uses a text completion template in both
 loading modes, with examples for the built-in natural-language and Danbooru presets.
 
 The shared mode keeps a KV cache for each refinement. Qwen3.5 also caches its
-DeltaNet recurrent state and convolution history. Shared decoding can still slow down when
+DeltaNet recurrent state and convolution history. **Auto** can use a temporary
+CUDA graph while the active encoder is fully resident on the GPU. Dynamic
+weight patches and hooks use the original Forge path. Shared decoding can still slow down when
 Forge offloads part of the encoder to system RAM. For a speed comparison, start
 with **Max new tokens** set to 128 and use the same prompt,
 preset, and seed in both modes. **Status** reports tokens per second and
@@ -112,6 +114,25 @@ for exact formats, setup requirements, and testing coverage. MoE, CLIP, T5/UMT5,
 and other model families are not supported.
 
 ## RTX 4060 benchmarks
+
+### GGUF and active Forge encoders
+
+On an RTX 4060 8 GB, Qwen3.5 9B Q4_K_M GGUF generated **31.0 tokens/s**
+with Auto and **20.2 tokens/s** with Transformers. Both runs used the new packed
+kernels, a 31-token prompt and greedy decoding. Timing covers 128 streamed
+tokens after eight warm-up tokens. A separate CUDA graph replay test peaked at
+6.39 GB of PyTorch allocations. Leave **Keep input embeddings in system RAM**
+off to use packed GPU embeddings and graph decoding.
+
+The following microbenchmark used real checkpoint weights loaded into Forge Neo
+encoder classes in a separate Python process. Each run processed 64 single-token
+steps after warm-up with a fixed input token. It excludes sampling, streaming,
+graph setup and the image pipeline. WebUI throughput can be lower.
+
+| Resident Forge encoder | Original decoder | CUDA graph |
+| --- | ---: | ---: |
+| Qwen3 4B Heretic FP8 | 11.5 tok/s | 48.7 tok/s |
+| Qwen3-VL 4B INT8 ConvRot | 11.2 tok/s | 50.4 tok/s |
 
 ### Loading and first prompt
 
@@ -221,7 +242,9 @@ does not replace your choices or automatically import a `generation_config.json`
   for the original decoder or **MTP (experimental)** to try draft verification
   with a compatible Qwen3.5 checkpoint. Other models use Auto when MTP is
   selected. MTP uses extra VRAM and can be slower.
-  Check **Model details** for the decoder actually used.
+  GGUF graph decoding requires verified kernels for every packed projection.
+  Unsupported layouts use **Transformers** automatically. Check **Model details**
+  for the decoder actually used. Optimized arithmetic can change generated text.
 - **Keep supported quantized weights compressed** also keeps compatible Qwen
   input embeddings in INT8. When the input and output share weights, one INT8
   table serves both. Use **Also compress** to convert dense BF16/FP16 tables.

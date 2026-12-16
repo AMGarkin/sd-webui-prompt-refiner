@@ -1,5 +1,6 @@
 """Generate text with Forge Neo's active Qwen-family encoder."""
 
+from copy import copy
 from pathlib import Path
 
 import torch
@@ -10,12 +11,122 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from .checkpoints import open_checkpoint
 from .lm_heads import MissingLMHeadError
 from .models import logical_shape, profile, uses_base_completion
-from .quantization import GGUFLinear, QuantLinear, _load_quantized
+from .quantization import GGUFEmbedding, GGUFLinear, Int8Embedding, QuantLinear, _load_quantized
 from .qwen35 import HybridCache, cached_delta_attention, cached_gated_attention
 
 
 class ForgeEncoderUnavailable(RuntimeError):
     """Report a missing or incompatible active Forge encoder."""
+
+
+def _projection(weight, dtype):
+    """Borrow row-scaled Forge codes or a dense matrix without copying model weights."""
+    if getattr(weight, "gguf_cls", None) is not None:
+        op = GGUFLinear(weight)
+        if not op.prepare(dtype):
+            raise ValueError("unverified Forge GGUF layout")
+        return op
+    data = getattr(weight, "_qdata", weight)
+    params = getattr(weight, "_params", None)
+    if data.dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
+        scale = getattr(params, "scale", None)
+        if (not data.is_contiguous() or data.shape != weight.shape or getattr(params, "transposed", False)
+                or getattr(params, "block_scale", None) is not None):
+            raise ValueError("unsupported Forge quantization layout")
+        if scale is None:
+            if data.dtype == torch.int8:
+                raise ValueError("missing INT8 scale")
+            scale = data.new_ones(1, dtype=torch.float32)
+        if scale.numel() not in (1, data.shape[0]) or scale.device != data.device:
+            raise ValueError("unsupported Forge scale")
+        group = params.convrot_groupsize if getattr(params, "convrot", False) else 0
+        scale = scale.float().reshape(-1).expand(data.shape[0]).contiguous()
+        return QuantLinear(data, scale, group, autotune_int8=False)
+    if params is not None or data.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("unsupported Forge weight")
+    op = torch.nn.Linear(data.shape[1], data.shape[0], bias=False, device="meta")
+    op.weight = weight
+    return op
+
+
+def _borrow(module, dtype):
+    """Copy only module containers and replace compatible Forge projections locally."""
+    weight = getattr(module, "weight", None)
+    if weight is not None and len(weight.shape) == 2 and type(module).__name__ == "Linear":
+        op = _projection(weight, dtype)
+        bias = getattr(module, "bias", None)
+        if bias is not None:
+            op.bias = torch.nn.Parameter(bias.to(dtype), requires_grad=False)
+        return op
+    if getattr(weight, "gguf_cls", None) is not None and type(module).__name__ != "Embedding":
+        raise ValueError("unrecognized Forge GGUF module")
+    view = copy(module)
+    view._modules = {k: _borrow(v, dtype) if v is not None else None
+                     for k, v in module._modules.items()}
+    return view
+
+
+class ForgeGraphView:
+    """Request-local decoder sharing the resident encoder's storage under Forge's lock."""
+
+    def __init__(self, adapter):
+        """Validate residency and patches before preparing graph-only operations."""
+        for module in adapter.modules():
+            if (getattr(module, "weight_function", None) or getattr(module, "bias_function", None)
+                    or module._forward_hooks or module._forward_pre_hooks):
+                raise ValueError("dynamic Forge patches or hooks")
+        dtype = adapter._compute_dtype
+        self.model = _borrow(adapter.encoder.model, dtype)
+        self.config = copy(self.model.config)
+        self.dtype = dtype
+        embedding = self.model.embed_tokens
+        tied = _projection(embedding.weight, dtype)
+        if isinstance(tied, GGUFLinear):
+            embedding = GGUFEmbedding(tied.weight, dtype)
+            embedding.projection = tied
+            self.model.embed_tokens = embedding
+        elif isinstance(tied, QuantLinear):
+            self.model.embed_tokens = Int8Embedding(
+                tied.weight, tied.scale, tied.group_size, dtype
+            ).to(tied.weight.device)
+        self.lm_head = adapter.head if adapter.head is not None else tied
+        if isinstance(self.lm_head, torch.nn.Embedding):
+            self.lm_head = _projection(self.lm_head.weight, dtype)
+        if isinstance(self.lm_head, GGUFLinear) and not self.lm_head.prepare(dtype):
+            raise ValueError("unsupported GGUF output head")
+        if isinstance(adapter, ForgeQwen35ForText):
+            self.config.linear_conv_kernel_dim = getattr(self.config, "conv_kernel_size", 4)
+            for i, block in enumerate(self.model.layers):
+                layer = getattr(block, "linear_attn", None)
+                if layer is not None:
+                    layer.index, layer.config = i, self.config
+        count = sum(isinstance(m, (QuantLinear, GGUFLinear)) for m in self.model.modules())
+        adapter._pr_route = f"Forge graph view, {count} packed projections"
+
+    def text_rope(self, slots):
+        """Use Forge's text-only frequencies in the fixed-size attention cache."""
+        from backend.nn.llm.llama import precompute_freqs_cis
+        c = self.config
+        cos, sin, _ = precompute_freqs_cis(c.head_dim, slots[None], c.rope_theta,
+                                          c.rope_scale, c.rope_dims, device=slots.device)
+        return cos[:, 0].to(self.dtype), torch.cat((sin, sin), -1)[:, 0].to(self.dtype)
+
+    def hybrid_step(self, tokens, cache):
+        """Decode a Qwen3.5 token with static KV storage and optional fused recurrence."""
+        x = self.model.embed_tokens(tokens).to(self.dtype)
+        for i, block in enumerate(self.model.layers):
+            h = block.input_layernorm(x)
+            layer = getattr(block, "linear_attn", None)
+            if layer is None:
+                update = cached_gated_attention(block.self_attn, h, cache.position, self.config, i, cache)
+            elif cache.fused:
+                update = cache.delta(layer, h)
+            else:
+                out, gate = cached_delta_attention(layer, h, self.config, i, cache)
+                update = layer.out_proj((layer.norm(out) * torch.nn.functional.silu(gate)).flatten(2))
+            x = x + update
+            x = x + block.mlp(block.post_attention_layernorm(x))
+        return self.lm_head(self.model.norm(x))
 
 
 class ForgeKVCache:
@@ -35,6 +146,10 @@ class ForgeQwenForText(PreTrainedModel, GenerationMixin):
     """Expose last-token logits to Transformers without constructing another decoder."""
 
     cache_type = ForgeKVCache
+
+    def graph_view(self):
+        """Build a temporary view only after Forge has placed the encoder."""
+        return ForgeGraphView(self)
 
     def __init__(self, encoder, device, head=None):
         """Borrow the Forge encoder and enable cached text generation."""

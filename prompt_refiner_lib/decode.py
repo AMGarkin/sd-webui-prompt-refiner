@@ -1,4 +1,4 @@
-"""Reusable CUDA graphs for standalone Qwen text generation."""
+"""CUDA graphs for standalone and Forge-managed Qwen text generation."""
 
 import torch
 
@@ -8,10 +8,14 @@ from .sampling import DecodePenalties
 
 
 def _prompt_cache(past):
-    """Expose the Transformers prefill KV tensors without copying prompt storage."""
+    """Expose Transformers or Forge prefill tensors without copying prompt storage."""
     if isinstance(past, HybridCache):
         return past
     source = HybridCache()
+    if hasattr(past, "layers") and isinstance(past.layers, dict):
+        source.kv = {i: pair[:2] for i, pair in past.layers.items()}
+        source.length = past.length
+        return source
     for index, layer in enumerate(past):
         source.kv[index] = layer[:2]
     source.length = source.kv[0][0].shape[2]
@@ -36,7 +40,7 @@ def _full_attention_step(model, token, cache):
         q = attn.q_proj(h).view(1, -1, 1, dim)
         k = attn.k_proj(h).view(1, -1, 1, dim)
         v = attn.v_proj(h).view(1, -1, 1, dim)
-        if hasattr(attn, "q_norm"):
+        if getattr(attn, "q_norm", None) is not None:
             q, k = attn.q_norm(q), attn.k_norm(k)
         keys, values = cache.kv[i]
         keys.index_copy_(2, cache.position.flatten(), rotate(k))
@@ -63,7 +67,9 @@ class StaticCache(HybridCache):
         self.capacity = capacity
         self.slots = torch.arange(capacity, device=device)
         self.position = self.slots[:1].clone().view(1, 1)
-        if not isinstance(model, Qwen35ForCausalLM):
+        if not source.conv and hasattr(model, "text_rope"):
+            self.rope = model.text_rope(self.slots)
+        elif not isinstance(model, Qwen35ForCausalLM) and not source.conv:
             # Keep Transformers' rotary frequency matmul outside graph capture.
             self.rope = model.model.rotary_emb(source.kv[0][0], self.slots[None, :])
         for i, pair in source.kv.items():
@@ -195,7 +201,9 @@ class DecodeGraph:
                 tokens = torch.cat((tokens, self.guess), dim=1)
                 positions = positions + cache.slots[:2]
             cache.mask = torch.le(cache.slots, positions.view(-1, 1), out=mask)
-            if isinstance(model, Qwen35ForCausalLM):
+            if hasattr(model, "hybrid_step") and cache.conv:
+                logits = model.hybrid_step(tokens, cache)
+            elif isinstance(model, Qwen35ForCausalLM):
                 result = model(tokens, position_ids=positions, past_key_values=cache,
                                output_hidden_states=self.draft is not None)
                 logits = result.logits
@@ -269,7 +277,23 @@ def _prepare(model, ids, limit, mtp=False):
         try:
             for layer in paired:
                 layer.verify_pair = True
-            graph = DecodeGraph(model, source, (needed + 255) // 256 * 256, ids.device, hidden)
+            view = model.graph_view() if hasattr(model, "graph_view") else model
+            graph = DecodeGraph(view, source, (needed + 255) // 256 * 256, ids.device, hidden)
+            if view is not model:
+                graph.view = view
+                graph.cache.reset(source)
+                probe = output.logits[:, -1].argmax(-1, keepdim=True)
+                check = graph.run(probe)
+                # The eager step replaces recurrent entries. Preserve prefill references.
+                if isinstance(output.past_key_values, HybridCache):
+                    from copy import copy
+                    source = copy(source)
+                    source.kv, source.conv, source.recurrent = (
+                        source.kv.copy(), source.conv.copy(), source.recurrent.copy())
+                reference = model(probe, past_key_values=output.past_key_values).logits[:, -1].float()
+                error = (check - reference).norm() / reference.norm().clamp_min(1e-6)
+                if not error.item() < 0.03:
+                    raise ValueError(f"Forge graph logits differ from eager execution ({error.item():.3g})")
         finally:
             for layer in paired:
                 layer.verify_pair = False
@@ -280,19 +304,31 @@ def _prepare(model, ids, limit, mtp=False):
     return graph, output.logits[:, -1].float()
 
 
+def _gguf_ready(model):
+    """Keep Neo's CPU-backed unpackers outside capture unless all kernels passed."""
+    if not getattr(model, "_pr_gguf_layers", 0):
+        return True
+    from .quantization import GGUFLinear
+    layers = [m for m in model.modules() if isinstance(m, GGUFLinear)]
+    return bool(layers) and all(m.prepare(model._pr_gguf_dtype) for m in layers)
+
+
 def generate(model, enc, options, stopping, mode="Auto"):
-    """Stream standalone CUDA Qwen models or fall back before emitting any output."""
+    """Stream eligible CUDA Qwen models or fall back before emitting any output."""
     ids = enc["input_ids"]
     limit = options["max_new_tokens"]
-    supported = isinstance(model, Qwen35ForCausalLM) or getattr(model, "_pr_profile", {}).get(
+    supported = hasattr(model, "graph_view") or isinstance(model, Qwen35ForCausalLM) or getattr(model, "_pr_profile", {}).get(
         "family") in ("Qwen3", "Qwen3-VL", "Qwen2.5-VL")
+    # Neo's GGUF unpackers can create CPU constants during capture. A failed
+    # capture can abort cudaMallocAsync even after Python catches the error.
     eligible = (mode != "Transformers" and supported
                 and ids.is_cuda and ids.shape[0] == 1
                 and 1 < limit and ids.shape[1] + limit <= 8192
                 and getattr(model, "_pr_graph_failed", None) != mode
                 and all(t.device == ids.device for t in model.parameters())
                 and all(t.device == ids.device for t in model.buffers())
-                and ("attention_mask" not in enc or bool(enc["attention_mask"].all())))
+                and ("attention_mask" not in enc or bool(enc["attention_mask"].all()))
+                and _gguf_ready(model))
     if eligible:
         try:
             with torch.cuda.device(ids.device):
@@ -306,8 +342,10 @@ def generate(model, enc, options, stopping, mode="Auto"):
                     history[:, :ids.shape[1]].copy_(ids)
                 mtp = mode == "MTP (experimental)" and hasattr(model, "_pr_mtp_path")
                 graph, scores = _prepare(model, ids, limit, mtp)
-        except (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError) as exc:
+        except (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError, AssertionError) as exc:
             print(f"[Prompt Refiner] CUDA decode unavailable, using Transformers: {exc}", flush=True)
+            if hasattr(model, "graph_view"):
+                model._pr_route = "Forge managed fallback"
             model._pr_graph = None
             model._pr_graph_failed = mode
             eligible = False

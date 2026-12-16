@@ -255,7 +255,7 @@ is never modified. The **Also compress** option allows the same table conversion
 for other Qwen safetensors with compressed storage enabled.
 
 **Text generation engine** in **Advanced model settings** keeps the previous
-Qwen3.5 decoder preference and applies it to all standalone Qwen families.
+Qwen3.5 decoder preference and applies it to standalone and active Forge encoders.
 
 - **Auto** runs prompt processing eagerly, then replays a CUDA graph with fixed
   KV storage. Qwen3, Qwen3-VL and Qwen2.5-VL reuse the text decoder's rotary
@@ -275,8 +275,15 @@ Qwen3.5 decoder preference and applies it to all standalone Qwen families.
   first 65,536 vocabulary rows. The target still samples from the full vocabulary.
   Text using many higher token IDs can see fewer accepted drafts.
   Without matching weights the decoder uses Auto.
+- Active Forge encoders prefill through Forge. A request-local view borrows
+  resident weights under the Forge queue lock. It can reuse row-scaled INT8,
+  ConvRot, FP8 and compatible GGUF projections. Dynamic patches, forward hooks
+  and offloaded parameters disable this path. Before streaming, the extension
+  compares one graph step against Forge and requires relative L2 error below
+  3% on the logits. It resets the cache after the check and releases the view
+  and graph at the end of the request. MTP selection uses Auto in shared mode.
 - **Transformers** releases the graph and uses the original generation path.
-  CPU, RAM-backed embeddings, shared Forge encoders, single-token requests and
+  CPU, RAM-backed embeddings, single-token requests and
   contexts above 8192 tokens (prompt plus output limit) use that path automatically.
   A graph setup failure also falls back before streaming and prints the reason.
 
@@ -425,14 +432,20 @@ weights packed. Dense embedding/norm/recurrent parameters use CPU decoding.
 Declared trailing MTP layers are skipped. Hadamard-folded Prism exports and MoE
 architectures are rejected; they require additional transform support.
 
-With compression enabled, linear weights stay packed using Neo's GGUF operations.
-Only the active layer is dequantized for computation; the full model is not expanded
-to BF16. Embeddings/norms are decoded on CPU during loading. Neo's baked linear
-records use FP16 scales, even when the selected activation/compute dtype differs.
-Resident record sizes can differ from file sizes. Each token still requires
-dequantizing every active linear weight and running a dense PyTorch linear
-operation; this is not a fused GGUF matrix-vector kernel. Different quantization
-layouts have different decoding costs, so a smaller file need not generate faster.
+With compressed storage enabled, compatible Q4_K, Q5_K, Q6_K and Q8_0
+projections use a fused Triton matrix-vector kernel on Neo's baked FP16-scale
+records. The loader keeps the small Qwen3.5 DeltaNet gates dense for fused
+recurrence. Compatible input embeddings decode only requested rows on CUDA.
+Multi-token projections use Neo's unpacker and PyTorch linear. Resident record
+sizes can differ from file sizes.
+
+Before graph capture, each packed projection must pass a layout check and
+a numerical comparison against Neo on a sample of rows. This prevents Neo's
+CPU-backed unpacking operations from running during capture. If any projection
+fails, Transformers can still use the verified kernels on other layers.
+Large row-aligned output heads use chunks of up to 4,096 rows on the fallback
+path. Different layouts have different costs, so a smaller file need not
+generate faster.
 Dense embeddings/output heads, temporary decoded layers, and the KV cache also
 consume VRAM. If Windows spills GPU allocations into shared system memory,
 generation can slow drastically even though loading succeeded. This path does not promise
