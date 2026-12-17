@@ -1,11 +1,31 @@
 """Persist an explicit allowlist of UI preferences without saving prompt text or secrets."""
 
+from contextlib import contextmanager, suppress
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
 import threading
+
+
+@contextmanager
+def atomic_destination(path):
+    """Provide a closed temporary path and publish it only after a successful write."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        yield temporary
+        os.replace(temporary, path)
+    finally:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+
+
+def atomic_write(path, content):
+    """Replace a file with complete bytes on the same filesystem."""
+    with atomic_destination(path) as temporary:
+        temporary.write_bytes(content)
 
 
 class SettingsStore:
@@ -60,32 +80,15 @@ class SettingsStore:
         """Save only the changed allowed preference; return nonfatal error text."""
         if not self.valid(key, value):
             return "This setting could not be saved because its value is invalid."
-        temporary = None
         try:
             with self.lock:
                 updated = {**self.values, key: value}
-                with tempfile.NamedTemporaryFile(
-                    dir=self.path.parent,
-                    prefix=self.path.name + ".",
-                    suffix=".tmp",
-                    delete=False,
-                ) as handle:
-                    temporary = Path(handle.name)
-                    handle.write(
-                        json.dumps(
-                            updated, indent=2, ensure_ascii=False, allow_nan=False
-                        ).encode("utf-8")
-                    )
-                os.replace(temporary, self.path)
+                atomic_write(self.path, json.dumps(
+                    updated, indent=2, ensure_ascii=False, allow_nan=False
+                ).encode("utf-8"))
                 self.values = updated
             return ""
         except (OSError, ValueError) as exc:
             message = f"Could not save settings.json: {exc}. Current controls still work; check folder write permissions."
             print(f"[Prompt Refiner] {message}", flush=True)
             return message
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass

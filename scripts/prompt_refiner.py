@@ -21,7 +21,6 @@ import random
 import re
 import sys
 import threading
-import tempfile
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +41,7 @@ if str(EXT_DIR) not in sys.path:
 # Forge imports extension scripts without guaranteeing their root is on sys.path.
 from prompt_refiner_lib import checkpoints, models  # noqa: E402
 from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRequest  # noqa: E402
-from prompt_refiner_lib.preferences import SettingsStore  # noqa: E402
+from prompt_refiner_lib.preferences import SettingsStore, atomic_destination, atomic_write  # noqa: E402
 from prompt_refiner_lib.prompt_rules import FAMILY_DEFAULTS, image_family, preset_for, restore_tags, split_tags  # noqa: E402
 from prompt_refiner_lib.sampling import SAMPLING_DEFAULTS, sampling_kwargs  # noqa: E402
 from prompt_refiner_lib.lm_heads import KNOWN_HEAD_SOURCES, MissingLMHeadError  # noqa: E402
@@ -146,26 +145,13 @@ def load_presets():
     return data
 
 
-def _replace_preset_file(path, content):
-    """Replace a file atomically using a temporary file on the same filesystem."""
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(content)
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
 def save_presets(data):
     """Keep one previous version before atomically replacing the current presets."""
     content = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
     with _PRESET_LOCK:
         if PRESETS_FILE.exists():
-            _replace_preset_file(PRESETS_FILE.with_suffix(".json.bak"), PRESETS_FILE.read_bytes())
-        _replace_preset_file(PRESETS_FILE, content)
+            atomic_write(PRESETS_FILE.with_suffix(".json.bak"), PRESETS_FILE.read_bytes())
+        atomic_write(PRESETS_FILE, content)
 
 
 def select_preset_ui(name):
@@ -224,35 +210,33 @@ def _encoder_dirs():
     return [d for d in dirs if d.is_dir()]
 
 
-def _is_supported_file(path):
-    """Cache architecture header checks until the checkpoint changes on disk."""
-    try:
-        stat = path.stat()
-        key = (str(path), stat.st_mtime_ns, stat.st_size)
-    except OSError:
-        return False
-    if key not in _SIGNATURE_CACHE:
-        _SIGNATURE_CACHE[key] = checkpoints.is_supported(path)
-    return _SIGNATURE_CACHE[key]
-
-
 def list_encoders():
     """Discover supported safetensors/GGUF files and disambiguate duplicate names."""
-    _ENCODER_PATHS.clear()
-    seen = set()
+    global _ENCODER_PATHS, _SIGNATURE_CACHE
+    paths, signatures = {}, {}
     for directory in _encoder_dirs():
         for path in sorted(directory.rglob("*")):
             if path.suffix.lower() not in (".safetensors", ".gguf") or not path.is_file():
                 continue
-            resolved = str(path.resolve())
-            if resolved in seen or not _is_supported_file(path):
+            try:
+                resolved = path.resolve()
+                stat = path.stat()
+            except OSError:
                 continue
-            seen.add(resolved)
+            if resolved in signatures:
+                continue
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            cached = _SIGNATURE_CACHE.get(resolved)
+            supported = cached[1] if cached and cached[0] == stamp else checkpoints.is_supported(path)
+            signatures[resolved] = (stamp, supported)
+            if not supported:
+                continue
             name = str(path.relative_to(directory))
-            if name in _ENCODER_PATHS:
+            if name in paths:
                 name = str(path)
-            _ENCODER_PATHS[name] = path
-    return list(_ENCODER_PATHS)
+            paths[name] = path
+    _ENCODER_PATHS, _SIGNATURE_CACHE = paths, signatures
+    return list(paths)
 
 
 # --------------------------------------------------------------------------------------
@@ -307,7 +291,7 @@ def _pick_lm_head(choice, enc_path, vocab, hidden, profile=None):
     Equal dimensions do not establish compatibility: unrelated fine-tunes often
     share the same shape. An explicit selection is the user's checkpoint binding.
     """
-    from safetensors import safe_open
+    from safetensors import SafetensorError, safe_open
 
     def validate(path):
         """Require an existing output head with matching vocabulary and hidden sizes."""
@@ -329,9 +313,12 @@ def _pick_lm_head(choice, enc_path, vocab, hidden, profile=None):
     matches = []
     if source:
         for path in sorted(LM_HEAD_DIR.glob("*.safetensors")):
-            with safe_open(str(path), "pt", device="cpu") as f:
-                if (f.metadata() or {}).get("source") == source:
-                    matches.append(validate(path))
+            try:
+                with safe_open(str(path), "pt", device="cpu") as f:
+                    if (f.metadata() or {}).get("source") == source:
+                        matches.append(validate(path))
+            except (OSError, SafetensorError) as exc:
+                print(f"[Prompt Refiner] Skipping unreadable LM head {path.name}: {exc}", flush=True)
     if len(matches) > 1:
         raise RuntimeError("Several LM heads match the original source; select one explicitly.")
     return matches[0] if matches else None
@@ -433,7 +420,8 @@ def _create_lm_head(repo_id, as_int8, token):
     out = Path(candidate).resolve()
     if out.parent != output_dir:
         raise RuntimeError("The download must be saved inside the LM head directory.")
-    save_file(tensors, str(out), metadata={"source": repo_id, "format": "int8-rowwise" if as_int8 else "dense"})
+    with atomic_destination(out) as temporary:
+        save_file(tensors, str(temporary), metadata={"source": repo_id, "format": "int8-rowwise" if as_int8 else "dense"})
     mb = out.stat().st_size / 1e6
     names = list_lm_heads()
     yield (_bar(1.0, f"Saved {out_name} ({mb:.0f} MB). It is selected below."),
@@ -490,20 +478,28 @@ def unload_model():
 
 
 def _free_forge_vram():
-    """Try to unload Forge models and release unused CUDA memory."""
+    """Release Forge models and report any failure to the console and caller."""
+    warning = ""
     try:
         from backend import memory_management as mm
 
         mm.unload_all_models()
         mm.soft_empty_cache()
-    except Exception:
-        pass
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    except Exception as exc:
+        warning = f"Warning: could not unload Forge models ({exc}). "
+    try:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception as exc:
+        warning += f"Warning: could not clear GPU memory ({exc}). "
+    if warning:
+        warning = " ".join(warning.split()) + " "
+        print(f"[Prompt Refiner] {warning}", flush=True)
+    return warning
 
 
-def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram, keep_q=True, compress=False,
+def _get_model(encoder_name, device, dtype_choice, rope_choice, free_vram, warnings, keep_q=True, compress=False,
                lm_choice="Auto", family="Auto", tokenizer_override="", host_embeddings=False):
     """Cache a model only while its weights, configuration, and tokenizer stay unchanged."""
     path = _ENCODER_PATHS.get(encoder_name)
@@ -513,7 +509,6 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
     if path is None:
         raise RuntimeError("Select a supported Qwen text encoder in models/text_encoder.")
 
-    device = "cuda" if (device_choice.startswith("auto") and torch.cuda.is_available()) or device_choice == "cuda" else "cpu"
     dtype = _pick_dtype(dtype_choice, device)
     resolved = models.inspect_profile(path, family)
     tokenizer_dir = models.find_tokenizer(path, resolved, script_path, LOCAL_TOKENIZER_DIR, tokenizer_override)
@@ -534,7 +529,7 @@ def _get_model(encoder_name, device_choice, dtype_choice, rope_choice, free_vram
     if _STATE["model"] is not None:
         unload_model()
     if device == "cuda" and free_vram:
-        _free_forge_vram()
+        warnings.append(_free_forge_vram())
 
     # Tokenizer parsing is CPU-only and independent of checkpoint materialization.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="refiner-tokenizer") as pool:
@@ -596,9 +591,9 @@ def _build_base_completion(system, user):
     return "\n\n".join(task)
 
 
-def _clean_output(text: str) -> str:
-    """Remove reasoning blocks, surrounding code fences, and enclosing quotes."""
-    if "</think>" in text and "<think>" not in text:  # template already opened the block (Thinking-2507)
+def _clean_output(text: str, thinking_open=False) -> str:
+    """Hide reasoning, including blocks opened by the template, and strip fences and quotes."""
+    if thinking_open or ("</think>" in text and "<think>" not in text):
         text = "<think>" + text
     stripped = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     stripped = re.sub(r"<think>.*$", "", stripped, flags=re.DOTALL)  # unfinished thinking
@@ -783,7 +778,8 @@ def run_refine(
         t0 = time.time()
         model = tokenizer = enc = thread = None
         errors = []
-        released = completed = False
+        warnings = []
+        started = released = completed = False
         base_completion = False
 
         def release_run(exc=None):
@@ -819,18 +815,29 @@ def run_refine(
             released = True
 
         try:
+            auto_cuda = not use_forge_encoder and device_choice.startswith("auto") and torch.cuda.is_available()
+            device = "cuda" if auto_cuda or device_choice == "cuda" else "cpu"
             if use_forge_encoder:
-                from modules.call_queue import queue_lock
-                from prompt_refiner_lib.forge_encoder import ForgeEncoderUnavailable, load_active_encoder
-
                 msg = "Preparing the active Forge encoder..."
-                yield gr.update(), msg, _bar(None, msg, busy=True)
+            elif _STATE["model"] is not None:
+                msg = "Preparing selected model..."
+            else:
+                msg = "Loading model from file (reading and decoding weights)..."
+            yield gr.update(), msg, _bar(None, msg, busy=True)
+            if use_forge_encoder or device == "cuda":
+                from modules.call_queue import queue_lock
+
                 run_context.enter_context(queue_lock)
                 if _STOP.is_set():
                     run_context.close()
-                    yield gr.update(), "Stopped before loading the active Forge encoder.", ""
+                    yield gr.update(), "Stopped before loading the model.", ""
                     return
                 t0 = time.time()
+
+            started = True
+            if use_forge_encoder:
+                from prompt_refiner_lib.forge_encoder import ForgeEncoderUnavailable, load_active_encoder
+
                 unload_model()
                 try:
                     model, tokenizer, model_family, details, source, base_completion = load_active_encoder(lm_choice, _pick_lm_head)
@@ -841,14 +848,10 @@ def run_refine(
                 device = model.device
                 w8a8_prefill = False
             else:
-                # Reset before loading so the peak includes model construction and inference.
-                if torch.cuda.is_available() and device_choice != "cpu":
+                if device == "cuda":
                     torch.cuda.reset_peak_memory_stats()
-                cached = _STATE["model"] is not None
-                msg = "Preparing selected model..." if cached else "Loading model from file (reading and decoding weights)..."
-                yield gr.update(), msg, _bar(None, msg, busy=True)
                 model, tokenizer, device = _get_model(
-                    encoder_name, device_choice, dtype_choice, rope_choice, free_vram,
+                    encoder_name, device, dtype_choice, rope_choice, free_vram, warnings,
                     keep_q, compress, lm_choice, family, tokenizer_override, host_embeddings,
                 )
                 model_family = model._pr_profile["family"]
@@ -866,6 +869,7 @@ def run_refine(
                 text = _build_base_completion(system_prompt.strip(), prompt)
             else:
                 text = _build_chat(system_prompt, prompt, empty_think and not thinking_only, tokenizer, model_family)
+            thinking_open = not base_completion and text.rstrip().endswith("<think>")
             enc = tokenizer(text, return_tensors="pt", add_special_tokens=False).to(device)
             n_prompt = enc["input_ids"].shape[1]
             if n_prompt + max_new_tokens > model.config.max_position_embeddings:
@@ -915,7 +919,7 @@ def run_refine(
             thread = threading.Thread(target=worker, daemon=True)
             thread.start()
 
-            def snapshot(final=False):
+            def snapshot():
                 """Decode collected output and summarize token counts and generation speed."""
                 ids = list(streamer.ids)
                 n = len(ids)
@@ -923,7 +927,7 @@ def run_refine(
                 decoded = tokenizer.decode(ids, skip_special_tokens=True) if ids else ""
                 if base_completion:
                     decoded = decoded.partition("\nIdea:")[0]
-                shown = _clean_output(decoded)
+                shown = _clean_output(decoded, thinking_open)
                 if streamer.t_first is None:
                     label = f"Reading prompt ({n_prompt} tokens)..."
                 else:
@@ -947,7 +951,7 @@ def run_refine(
             if errors:
                 raise errors[0]
 
-            result, n, rate, _ = snapshot(final=True)
+            result, n, rate, _ = snapshot()
             t_gen = time.time() - t1
             t_first = (streamer.t_first - t1) if streamer.t_first else t_gen
             stopped = " (stopped by user)" if _STOP.is_set() else ""
@@ -965,15 +969,16 @@ def run_refine(
             status = (f"{thinking_note}Done{stopped}.{limit_note}{steady} {n} tokens in {t_gen:.1f}s ({rate:.1f} tok/s), prompt processing {t_first:.1f}s, "
                       f"model load {t_load:.1f}s, seed {seed}.\n{details}; decoder: {decoder}; "
                       f"{_describe(model, device, w8a8_prefill, forge_managed=use_forge_encoder)}")
-            if use_forge_encoder:
+            status = "".join(warnings) + status
+            if use_forge_encoder or not keep_loaded:
                 release_run()
-                run_context.close()
+            run_context.close()
             print("[Prompt Refiner] " + status.replace("\n", "\n[Prompt Refiner] "), flush=True)
             completed = True
             yield result, status, _bar(1.0, f"Done{stopped} - {n} tokens, {rate:.1f} tok/s")
         except (MissingLMHeadError, models.UnknownModelSignatureError, models.ConditioningEncoderError) as exc:
             # Known setup failures belong in Status, not Gradio's exception queue.
-            message = str(exc)
+            message = "".join(warnings) + str(exc)
             print(f"[Prompt Refiner] Setup needed: {message}", flush=True)
             release_run(exc)
             run_context.close()
@@ -982,13 +987,13 @@ def run_refine(
             release_run(exc)
             raise
         except Exception as e:
-            message = f"{type(e).__name__}: {e}"
+            message = "".join(warnings) + f"{type(e).__name__}: {e}"
             print(f"[Prompt Refiner] Failed: {message}", flush=True)
             traceback.print_exc()
             release_run(e)
             raise gr.Error(message) from None
         finally:
-            if not released and (use_forge_encoder or not keep_loaded or not completed):
+            if started and not released and (use_forge_encoder or not keep_loaded or not completed):
                 release_run()
 
 
@@ -1072,9 +1077,10 @@ def run_lm_studio(port, model, token, prompt, system_prompt, temperature, top_p,
             run_context.close()
             yield gr.update(), "Stopped by user.", ""
             return
+        warning = ""
         if free_vram:
             unload_model()
-            _free_forge_vram()
+            warning = _free_forge_vram()
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
         fragments = []
@@ -1141,9 +1147,12 @@ def run_lm_studio(port, model, token, prompt, system_prompt, temperature, top_p,
             status += f" {event['release_error']}"
         elif event["instance"]:
             status += " Model released."
+        status = warning + status
         details = f"LM Studio · {event['instance'] or model} · 127.0.0.1:{request.port}"
         progress = "" if stopped_by_user or event["error"] or event["release_error"] else _bar(1.0, status)
-        yield output or gr.update(), f"{status}\n{details}", progress
+        if not output and (stopped_by_user or event["error"]):
+            output = gr.update()
+        yield output, f"{status}\n{details}", progress
 
 
 def _lm_studio_completion_status(result, max_new_tokens, output):
@@ -1446,9 +1455,26 @@ def on_ui_tabs():
             show_progress="hidden",
         )
         def _refresh(current):
-            """Refresh encoder choices while preserving a still-valid selection."""
+            """Refresh encoder choices and keep saved selections valid."""
             names = list_encoders()
-            return gr.update(choices=names, value=current if current in names else (names[0] if names else None))
+            with settings.lock:
+                settings.choices["encoder"] = names or [None]
+            return gr.update(choices=names, value=current if current in names else next(iter(names), None))
+
+        def _refresh_heads(current):
+            """Refresh output heads and fall back to Auto when a file disappeared."""
+            names = ["Auto"] + list_lm_heads()
+            with settings.lock:
+                settings.choices["lm_head"] = names
+            return gr.update(choices=names, value=current if current in names else "Auto")
+
+        def _download_head(repo, as_int8, token):
+            """Allow the downloaded head to be remembered before selecting it."""
+            for progress, update in create_lm_head_ui(repo, as_int8, token):
+                if "choices" in update:
+                    with settings.lock:
+                        settings.choices["lm_head"] = update["choices"]
+                yield progress, update
 
         refresh_btn.click(_refresh, inputs=[encoder], outputs=[encoder])
 
@@ -1478,12 +1504,12 @@ def on_ui_tabs():
             outputs=[lm_studio_model, lm_studio_status], show_progress="hidden",
         )
 
-        lm_refresh.click(lambda cur: gr.update(choices=["Auto"] + list_lm_heads(), value=cur),
+        lm_refresh.click(_refresh_heads,
                          inputs=[lm_choice], outputs=[lm_choice])
         lm_source.input(lambda name: KNOWN_HEAD_SOURCES.get(name, ""), inputs=[lm_source], outputs=[lm_repo])
         lm_repo.input(lambda repo: next((name for name, value in KNOWN_HEAD_SOURCES.items() if value == repo), next(iter(KNOWN_HEAD_SOURCES))),
                       inputs=[lm_repo], outputs=[lm_source])
-        lm_btn.click(create_lm_head_ui, inputs=[lm_repo, lm_int8, lm_token], outputs=[lm_status, lm_choice],
+        lm_btn.click(_download_head, inputs=[lm_repo, lm_int8, lm_token], outputs=[lm_status, lm_choice],
                      show_progress="hidden")
 
         # Only user selection reloads the editor; programmatic dropdown updates
