@@ -26,6 +26,20 @@ packages; it does not install or upgrade them.
    Each LoRA name is sent once, with the result's weight when both prompts contain it.
    **Use result as input** lets you refine it again.
 
+**Auto (match image model)** is optional and off by default. It checks the
+selected Forge image checkpoint each time you refine, even when using LM Studio.
+Open **Automatic preset assignments** to choose a saved preset for each family.
+By default, Anima uses Danbooru tags, SD 1.5 and SDXL use comma-separated
+keywords, and FLUX, Krea, Qwen-Image, Z-Image and other models use natural
+language. Status shows the resolved family and preset. Turn Auto off to use
+your manual selection and any unsaved edits again.
+
+**Protect extra-network tags** is on by default. It removes directives such as
+`<lora:portrait:0.8>` and `<hypernet:style:1>` before sending your idea to the
+LLM. Leading tags return at the start of the result, and other tags go at the
+end. Identical directives appear once. Labels such as `<Picture 1>` stay in
+the text. **Preserve LoRA** separately controls tags in the destination prompt.
+
 Expand **System prompt & presets** to edit instructions. **Save preset** updates
 an existing name; change the name to save a copy. Presets can also be deleted,
 and one backup of the previous version is kept.

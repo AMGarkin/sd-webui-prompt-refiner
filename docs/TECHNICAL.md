@@ -113,6 +113,19 @@ Qwen3.5 uses the extension's local decoder with Forge's Transformers 4.x package
 
 ## Controls, settings, and presets
 
+**Auto (match image model)** uses the loaded Forge engine when it matches
+the selected image checkpoint. Otherwise the extension checks the checkpoint
+filename without loading it. Custom filenames may match **Other** until the
+model loads. Auto reads saved instructions at refinement time and leaves the
+manual editor unchanged. Missing assignments fall back to the family default,
+then Natural language, then the first available preset. With no presets, save
+one or switch Auto off. The assignments in `settings.json` contain names only.
+
+**Protect extra-network tags** recognizes single-line `<name:arguments>`
+directives in the input idea for both Forge and LM Studio. Disable this option
+to pass literal text in this format to the language model. Tag-only input
+returns unchanged without running inference.
+
 The prompt and result are side by side, with refinement controls below the prompt
 and transfer buttons below the result. Preset selection, **Max new tokens**, and
 **Disable thinking via chat template** are available beside the prompt; disabling

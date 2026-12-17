@@ -43,6 +43,7 @@ if str(EXT_DIR) not in sys.path:
 from prompt_refiner_lib import checkpoints, models  # noqa: E402
 from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRequest  # noqa: E402
 from prompt_refiner_lib.preferences import SettingsStore  # noqa: E402
+from prompt_refiner_lib.prompt_rules import FAMILY_DEFAULTS, image_family, preset_for, restore_tags, split_tags  # noqa: E402
 from prompt_refiner_lib.sampling import SAMPLING_DEFAULTS, sampling_kwargs  # noqa: E402
 from prompt_refiner_lib.lm_heads import KNOWN_HEAD_SOURCES, MissingLMHeadError  # noqa: E402
 from prompt_refiner_lib.quantization import GPTQLinear, PackedLinear, QuantLinear, _FP8_TRITON, _TRITON  # noqa: E402
@@ -115,6 +116,21 @@ DEFAULT_PRESETS = {
 
 
 _PRESET_LOCK = threading.RLock()
+
+
+def selected_image_family():
+    """Read the selected Forge checkpoint without triggering a model load."""
+    name = str(getattr(getattr(shared, "opts", None), "sd_model_checkpoint", "") or "")
+    try:
+        from modules.sd_models import model_data
+    except ImportError:
+        return image_family(name)
+    params = getattr(model_data, "forge_loading_parameters", {})
+    info = params.get("checkpoint_info")
+    if info is not None and (not name or name in getattr(info, "ids", ()) or name == info.name):
+        loaded = model_data.forge_hash == str(params)
+        return image_family(info.name, model_data.sd_model if loaded else None)
+    return image_family(name)
 
 
 def load_presets():
@@ -1244,6 +1260,18 @@ def on_ui_tabs():
                     stop_btn = gr.Button("Stop", scale=1)
                 preset = gr.Dropdown(label="System prompt preset", choices=preset_names,
                                      value=preset_names[0] if preset_names else None)
+                auto = gr.Checkbox(label="Auto (match image model)", value=False,
+                                   info="Use the saved preset for the selected Forge checkpoint instead of the manual editor.")
+                with gr.Accordion("Automatic preset assignments", open=False):
+                    assignments = {}
+                    groups = list(FAMILY_DEFAULTS)
+                    for index in range(0, len(groups), 2):
+                        with gr.Row():
+                            for group in groups[index:index + 2]:
+                                assignments[group] = gr.Dropdown(
+                                    label=group, choices=preset_names, value=preset_for(group, presets))
+                protect_tags = gr.Checkbox(label="Protect extra-network tags", value=True,
+                                           info="Keep tags such as <lora:name:1> out of the LLM and restore them in the result.")
                 max_new = gr.Slider(32, 4096, value=768, step=16, label="Max new tokens")
                 empty_think = gr.Checkbox(value=True, label="Disable thinking via chat template (switchable Qwen3 / Qwen3.5 only)",
                                           info="Dedicated Thinking-2507 checkpoints cannot disable thinking.")
@@ -1359,6 +1387,8 @@ def on_ui_tabs():
         # Persist only explicitly listed controls. Prompt/result text, unsaved
         # instructions, preset-name drafts, download tokens, and status are excluded.
         controls = {
+            "auto_preset": auto, "protect_tags": protect_tags,
+            **{f"preset_{group}": control for group, control in assignments.items()},
             "backend": backend, "lm_studio_port": lm_studio_port, "lm_studio_model": lm_studio_model,
             "lm_studio_disable_reasoning": lm_studio_disable_reasoning,
             "encoder": encoder, "use_forge_encoder": use_forge_encoder, "preset": preset, "max_new_tokens": max_new,
@@ -1459,14 +1489,52 @@ def on_ui_tabs():
         # Only user selection reloads the editor; programmatic dropdown updates
         # must not clear the success/error message from a save or deletion.
         preset.input(select_preset_ui, inputs=[preset], outputs=[system_prompt, preset_name, preset_status])
-        save_btn.click(change_preset_ui, inputs=[preset_name, system_prompt],
-                       outputs=[preset, system_prompt, preset_name, preset_status])
-        delete_btn.click(lambda name: change_preset_ui(name, delete=True), inputs=[preset],
-                         outputs=[preset, system_prompt, preset_name, preset_status])
+        def _edit_presets(name, text, *current, delete=False):
+            """Keep the editor, assignment menus and saved-choice validation in sync."""
+            result = change_preset_ui(name, text, delete)
+            names = result[0].get("choices")
+            if names is None:
+                return (*result, *(gr.update() for _ in assignments))
+            menus = []
+            with settings.lock:
+                for key in ["preset", *(f"preset_{group}" for group in assignments)]:
+                    settings.choices[key] = names or [None]
+            for group, previous in zip(assignments, current):
+                menus.append(gr.update(choices=names, value=preset_for(group, names, previous)))
+            return (*result, *menus)
 
-        def _run_with_details(selected, port, model, token, disable_reasoning, name, idea, system, temp, p, k,
+        edit_outputs = [preset, system_prompt, preset_name, preset_status, *assignments.values()]
+        save_btn.click(_edit_presets, inputs=[preset_name, system_prompt, *assignments.values()],
+                       outputs=edit_outputs)
+        delete_btn.click(lambda name, *current: _edit_presets(name, None, *current, delete=True),
+                         inputs=[preset, *assignments.values()], outputs=edit_outputs)
+
+        def _run_with_details(use_auto, protect, selected, port, model, token, disable_reasoning, name, idea, system, temp, p, k,
                               minimum_p, penalty, limit, run_seed, dev, compute, theta, keep, free, *options):
-            """Run the selected backend and separate model diagnostics from status."""
+            """Resolve image presets and protect input tags for either generation backend."""
+            mapping = dict(zip(assignments, options))
+            options = options[len(assignments):]
+            note = ""
+            if use_auto:
+                group = selected_image_family()
+                try:
+                    available = load_presets()
+                except (OSError, ValueError) as exc:
+                    yield gr.update(), f"Could not read automatic presets: {exc}", "", ""
+                    return
+                chosen = preset_for(group, available, mapping[group])
+                if chosen is None:
+                    yield gr.update(), "Save a preset or turn off Auto before refining.", "", ""
+                    return
+                system = available[chosen]
+                note = f"Auto ({group}): {chosen}. "
+            leading, trailing = [], []
+            if protect:
+                source = idea or ""
+                idea, leading, trailing = split_tags(source)
+                if not idea and (leading or trailing):
+                    yield source, note + "Only extra-network tags found. Nothing to refine.", "", ""
+                    return
             if selected == "LM Studio":
                 updates = run_lm_studio(port, model, token, idea, system, temp, p, k, minimum_p, penalty, limit, free,
                                         disable_reasoning=disable_reasoning)
@@ -1476,13 +1544,13 @@ def on_ui_tabs():
             with closing(updates):
                 for result, message, progress in updates:
                     summary, _, details = message.partition("\n")
-                    yield result, summary, progress, details
+                    yield restore_tags(result, leading, trailing), note + summary, progress, details
 
         run_btn.click(
             _run_with_details,
-            inputs=[backend, lm_studio_port, lm_studio_model, lm_studio_token, lm_studio_disable_reasoning,
+            inputs=[auto, protect_tags, backend, lm_studio_port, lm_studio_model, lm_studio_token, lm_studio_disable_reasoning,
                     encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
-                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, empty_think,
+                    max_new, seed, device, dtype, rope, keep_loaded, free_vram, *assignments.values(), empty_think,
                     keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
                     use_forge_encoder, host_embeddings, decode_mode],
             outputs=[output, status, progress_html, model_details],
