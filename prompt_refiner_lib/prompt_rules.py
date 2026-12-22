@@ -56,20 +56,27 @@ _TAG = re.compile(r"<\w+:[^<>\r\n]+>")
 def split_tags(prompt):
     """Extract unique directives in order, distinguishing the initial tag group."""
     leading, trailing = [], []
+    parts = []
     end = 0
     prefix = True
     for match in _TAG.finditer(prompt):
-        if prompt[end:match.start()].strip(" \t\r\n,"):
+        gap = prompt[end:match.start()]
+        if gap.strip(" \t\r\n,"):
             prefix = False
+        # Replace each group of adjacent tags and horizontal whitespace with one space.
+        gap = gap.strip(" \t")
+        if gap:
+            parts.append(gap)
+            parts.append(" ")
         tag = match.group()
         if tag not in leading and tag not in trailing:
             (leading if prefix else trailing).append(tag)
         end = match.end()
     if not leading and not trailing:
         return prompt, leading, trailing
-    # Only try each whitespace run at its start to avoid quadratic retries.
-    text = re.sub(r"(?<![ \t])[ \t]*(?:" + _TAG.pattern + r"[ \t]*)+", " ", prompt)
-    text = re.sub(r"(?<![ \t])[ \t]+,", ",", text)
+    parts.append(prompt[end:].lstrip(" \t"))
+    text = "".join(parts)
+    text = ",".join(field.rstrip(" \t") for field in text.split(","))
     text = re.sub(r",(?:[ \t]*,)+[ \t]*", ", ", text)
     return text.strip(" \t\r\n,"), leading, trailing
 
