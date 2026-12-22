@@ -67,8 +67,9 @@ def split_tags(prompt):
         end = match.end()
     if not leading and not trailing:
         return prompt, leading, trailing
-    text = re.sub(r"[ \t]*(?:" + _TAG.pattern + r"[ \t]*)+", " ", prompt)
-    text = re.sub(r"[ \t]+,", ",", text)
+    # Only try each whitespace run at its start to avoid quadratic retries.
+    text = re.sub(r"(?<![ \t])[ \t]*(?:" + _TAG.pattern + r"[ \t]*)+", " ", prompt)
+    text = re.sub(r"(?<![ \t])[ \t]+,", ",", text)
     text = re.sub(r",(?:[ \t]*,)+[ \t]*", ", ", text)
     return text.strip(" \t\r\n,"), leading, trailing
 
