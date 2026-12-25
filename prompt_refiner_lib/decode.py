@@ -1,7 +1,10 @@
 """CUDA graphs for standalone and Forge-managed Qwen text generation."""
 
+import traceback
+
 import torch
 
+from .lora import LoRALinear
 from .qwen35 import HybridCache, Qwen35ForCausalLM
 from .quantization import QuantLinear, graph_gemv_buffers
 from .sampling import DecodePenalties
@@ -56,6 +59,18 @@ def _full_attention_step(model, token, cache):
     return model.lm_head(backbone.norm(x))
 
 
+def _gate_weight(projection):
+    """Materialize only the small dense DeltaNet gates read directly by the fused kernel."""
+    if isinstance(projection, LoRALinear):
+        base = projection.base
+        if isinstance(base, torch.nn.Linear) and base.bias is None:
+            update = projection.b.float() @ projection.a.float()
+            return (base.weight.float() + projection.scale * update).to(base.weight.dtype)
+    elif isinstance(projection, torch.nn.Linear) and projection.bias is None:
+        return projection.weight
+    return None
+
+
 class StaticCache(HybridCache):
     """Keep graph addresses stable while replacing all request-specific state."""
 
@@ -86,18 +101,19 @@ class StaticCache(HybridCache):
             from comfy_kitchen import gated_delta
             if (self.conv and c.linear_conv_kernel_dim == 4
                     and c.linear_key_head_dim == c.linear_value_head_dim == 128
-                    and gated_delta.is_available(device)
-                    and all(isinstance(p, torch.nn.Linear)
-                            for i in self.conv for p in (model.model.layers[i].linear_attn.in_proj_a,
-                                                        model.model.layers[i].linear_attn.in_proj_b))):
-                self.fused = gated_delta
+                    and gated_delta.is_available(device)):
+                for i, history in self.conv.items():
+                    layer = model.model.layers[i].linear_attn
+                    a, b = _gate_weight(layer.in_proj_a), _gate_weight(layer.in_proj_b)
+                    if a is None or b is None:
+                        self.constants.clear()
+                        break
+                    self.constants[i] = (layer.dt_bias.float(), -layer.A_log.float().exp(),
+                                         layer.norm.weight.to(history.dtype), a, b)
+                else:
+                    self.fused = gated_delta
         except (ImportError, AttributeError, OSError, RuntimeError):
-            pass
-        if self.fused:
-            for i, history in self.conv.items():
-                layer = model.model.layers[i].linear_attn
-                self.constants[i] = (layer.dt_bias.float(), -layer.A_log.float().exp(),
-                                     layer.norm.weight.to(history.dtype))
+            self.constants.clear()
         self.reset(source)
 
     def reset(self, source):
@@ -133,7 +149,7 @@ class StaticCache(HybridCache):
         i = layer.index
         proj, z = layer.in_proj_qkv(x), layer.in_proj_z(x)
         conv, state = self.conv[i], self.recurrent[i]
-        bias, decay, norm = self.constants[i]
+        bias, decay, norm, gate_a, gate_b = self.constants[i]
 
         def update(row, history, recurrent):
             """Advance one row, leaving the verified prefix available on rejection."""
@@ -141,7 +157,7 @@ class StaticCache(HybridCache):
                 proj[:, row:row + 1], history, layer.conv1d.weight
             )
             return self.fused.gated_delta_decode_fused(
-                mixed, x[:, row:row + 1], layer.in_proj_a.weight, layer.in_proj_b.weight,
+                mixed, x[:, row:row + 1], gate_a, gate_b,
                 bias, decay, recurrent,
                 layer.key_dim, layer.config.linear_num_key_heads,
                 layer.config.linear_key_head_dim ** -0.5, z[:, row:row + 1],
@@ -172,7 +188,7 @@ def _draft_projection(head):
 class DecodeGraph:
     """Capture a single decoder step and reuse it across prompts on the same model."""
 
-    def __init__(self, model, source, capacity, device, hidden=None):
+    def __init__(self, model, source, capacity, device, hidden=None, debug=False):
         """Warm up kernels on a side stream before recording a fixed-shape forward."""
         cache = self.cache = StaticCache(source, capacity, device, model)
         self.token = torch.zeros((1, 1), dtype=torch.long, device=device)
@@ -218,11 +234,11 @@ class DecodeGraph:
         self.buffers = {} if torch.cuda.get_allocator_backend() == "cudaMallocAsync" else None
         handle = graph_gemv_buffers.set(self.buffers)
         try:
-            self._capture(step, device, source.length)
+            self._capture(step, device, source.length, debug)
         finally:
             graph_gemv_buffers.reset(handle)
 
-    def _capture(self, step, device, length):
+    def _capture(self, step, device, length, debug):
         """Warm up and capture on a side stream using the same stable buffers."""
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device))
@@ -232,6 +248,9 @@ class DecodeGraph:
                 step()
             self.cache.position.fill_(length)
         torch.cuda.current_stream(device).wait_stream(stream)
+        if debug:
+            # Report asynchronous warm-up failures before capture obscures their origin.
+            torch.cuda.synchronize(device)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph, stream=stream, capture_error_mode="thread_local"):
             step()
@@ -263,7 +282,30 @@ def _processors(options):
     return processors
 
 
-def _prepare(model, ids, limit, mtp=False):
+def _verify_graph(model, graph, output, source, hidden):
+    """Compare a captured step and any MTP proposal with sequential eager logits."""
+    graph.cache.reset(source)
+    if hidden is not None:
+        graph.cache.hidden.copy_(hidden)
+    probe = output.logits[:, -1].argmax(-1, keepdim=True)
+    graph.run(probe, source.length)
+    past = output.past_key_values
+    if isinstance(past, HybridCache):
+        # Eager decoding replaces entries. Keep the prefill dictionaries intact.
+        from copy import copy
+        past = copy(past)
+        past.kv, past.conv, past.recurrent = past.kv.copy(), past.conv.copy(), past.recurrent.copy()
+    probes = (probe, graph.guess) if hidden is not None else (probe,)
+    for row, token in enumerate(probes):
+        result = model(token, past_key_values=past, use_cache=True)
+        past = result.past_key_values
+        reference = result.logits[:, -1].float()
+        error = (graph.logits[row:row + 1] - reference).norm() / reference.norm().clamp_min(1e-6)
+        if not error.item() < 0.03:
+            raise ValueError(f"Graph logits differ from eager execution at step {row + 1} ({error.item():.3g})")
+
+
+def _prepare(model, ids, limit, mtp=False, debug=False):
     """Prefill eagerly and reuse a bounded graph for this model and context size."""
     needed = ids.shape[1] + limit
     graph = getattr(model, "_pr_graph", None)
@@ -278,22 +320,11 @@ def _prepare(model, ids, limit, mtp=False):
             for layer in paired:
                 layer.verify_pair = True
             view = model.graph_view() if hasattr(model, "graph_view") else model
-            graph = DecodeGraph(view, source, (needed + 255) // 256 * 256, ids.device, hidden)
+            graph = DecodeGraph(view, source, (needed + 255) // 256 * 256, ids.device, hidden, debug)
             if view is not model:
                 graph.view = view
-                graph.cache.reset(source)
-                probe = output.logits[:, -1].argmax(-1, keepdim=True)
-                check = graph.run(probe)
-                # The eager step replaces recurrent entries. Preserve prefill references.
-                if isinstance(output.past_key_values, HybridCache):
-                    from copy import copy
-                    source = copy(source)
-                    source.kv, source.conv, source.recurrent = (
-                        source.kv.copy(), source.conv.copy(), source.recurrent.copy())
-                reference = model(probe, past_key_values=output.past_key_values).logits[:, -1].float()
-                error = (check - reference).norm() / reference.norm().clamp_min(1e-6)
-                if not error.item() < 0.03:
-                    raise ValueError(f"Forge graph logits differ from eager execution ({error.item():.3g})")
+            if view is not model or getattr(model, "_pr_lora", False):
+                _verify_graph(model, graph, output, source, hidden)
         finally:
             for layer in paired:
                 layer.verify_pair = False
@@ -313,7 +344,27 @@ def _gguf_ready(model):
     return bool(layers) and all(m.prepare(model._pr_gguf_dtype) for m in layers)
 
 
-def generate(model, enc, options, stopping, mode="Auto"):
+_GRAPH_ERRORS = (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError, AssertionError)
+
+
+def _prepare_decoder(model, ids, limit, mode, debug):
+    """Try speculative decoding first and retain single-token acceleration on failure."""
+    if (mode == "MTP (experimental)" and hasattr(model, "_pr_mtp_path")
+            and (debug or not getattr(model, "_pr_mtp_failed", False))):
+        try:
+            result = _prepare(model, ids, limit, True, debug)
+            model._pr_mtp_failed = False
+            return result
+        except _GRAPH_ERRORS as exc:
+            print(f"[Prompt Refiner] MTP unavailable, trying CUDA graph: {exc}", flush=True)
+            if debug:
+                traceback.print_exc()
+            model._pr_mtp_failed = True
+            model._pr_graph = None
+    return _prepare(model, ids, limit, False, debug)
+
+
+def generate(model, enc, options, stopping, mode="Auto", debug=False):
     """Stream eligible CUDA Qwen models or fall back before emitting any output."""
     ids = enc["input_ids"]
     limit = options["max_new_tokens"]
@@ -324,7 +375,7 @@ def generate(model, enc, options, stopping, mode="Auto"):
     eligible = (mode != "Transformers" and supported
                 and ids.is_cuda and ids.shape[0] == 1
                 and 1 < limit and ids.shape[1] + limit <= 8192
-                and getattr(model, "_pr_graph_failed", None) != mode
+                and (debug or getattr(model, "_pr_graph_failed", None) != mode)
                 and all(t.device == ids.device for t in model.parameters())
                 and all(t.device == ids.device for t in model.buffers())
                 and ("attention_mask" not in enc or bool(enc["attention_mask"].all()))
@@ -340,10 +391,13 @@ def generate(model, enc, options, stopping, mode="Auto"):
                     stop_strings = StopStringCriteria(options["tokenizer"], options["stop_strings"])
                     history = ids.new_empty((1, ids.shape[1] + limit))
                     history[:, :ids.shape[1]].copy_(ids)
-                mtp = mode == "MTP (experimental)" and hasattr(model, "_pr_mtp_path")
-                graph, scores = _prepare(model, ids, limit, mtp)
-        except (RuntimeError, ValueError, ImportError, TypeError, AttributeError, OSError, KeyError, AssertionError) as exc:
+                graph, scores = _prepare_decoder(model, ids, limit, mode, debug)
+                if getattr(model, "_pr_graph_failed", None) == mode:
+                    model._pr_graph_failed = None
+        except _GRAPH_ERRORS as exc:
             print(f"[Prompt Refiner] CUDA decode unavailable, using Transformers: {exc}", flush=True)
+            if debug:
+                traceback.print_exc()
             if hasattr(model, "graph_view"):
                 model._pr_route = "Forge managed fallback"
             model._pr_graph = None

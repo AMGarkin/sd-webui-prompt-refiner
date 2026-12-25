@@ -39,7 +39,7 @@ if str(EXT_DIR) not in sys.path:
     sys.path.insert(0, str(EXT_DIR))
 
 # Forge imports extension scripts without guaranteeing their root is on sys.path.
-from prompt_refiner_lib import checkpoints, models  # noqa: E402
+from prompt_refiner_lib import checkpoints, lora, models  # noqa: E402
 from prompt_refiner_lib.lm_studio import DEFAULT_PORT, LMStudioError, LMStudioRequest  # noqa: E402
 from prompt_refiner_lib.preferences import SettingsStore, atomic_destination, atomic_write  # noqa: E402
 from prompt_refiner_lib.prompt_rules import FAMILY_DEFAULTS, image_family, preset_for, restore_tags, split_tags  # noqa: E402
@@ -757,6 +757,7 @@ def run_refine(
     keep_q=True, compress=False, lm_choice="Auto", family="Auto", tokenizer_override="",
     presence_penalty=SAMPLING_DEFAULTS["presence_penalty"],
     w8a8_prefill=False, use_forge_encoder=False, host_embeddings=False, decode_mode="Auto",
+    lora_name="None", lora_strength=1.0, graph_debug=False,
 ):
     """Generator: streams the result text, a status line and a progress bar while generating."""
     if not prompt or not prompt.strip():
@@ -810,7 +811,7 @@ def run_refine(
                 )
             errors.clear()
             model = tokenizer = enc = None
-            if not use_forge_encoder:
+            if not use_forge_encoder and not (keep_loaded and isinstance(exc, lora.LoRAError)):
                 unload_model()
             released = True
 
@@ -858,6 +859,20 @@ def run_refine(
                 base_completion = model._pr_profile["base_completion"]
                 details = _STATE["info"]
                 _configure_quantized_prefill(model, w8a8_prefill)
+            if lora_name and lora_name != "None" and lora_strength:
+                path = lora.discover(shared.cmd_opts, models_path).get(lora_name)
+                if path is None:
+                    raise lora.LoRAError("Selected LoRA is missing. Refresh the LoRA list.")
+                if use_forge_encoder:
+                    applied, skipped = lora.apply_shared_lora(model, path, lora_strength)
+                else:
+                    model, applied, skipped = lora.apply_standalone_lora(
+                        model, path, lora_strength, device, _pick_dtype(dtype_choice, device)
+                    )
+                details += (f"; LoRA: {path.name} at {lora_strength:g}, {applied} applied, "
+                            f"{skipped} skipped")
+            elif not use_forge_encoder:
+                model._pr_adapter_cache = None
             t_load = time.time() - t0
 
             thinking_only = bool(re.search(r"thinking[-_ ]?2507", source, re.IGNORECASE))
@@ -909,7 +924,7 @@ def run_refine(
                 try:
                     with torch.inference_mode():
                         from prompt_refiner_lib.decode import generate
-                        decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode)
+                        decoder = generate(model, enc, gen_kwargs, _STOP.is_set, decode_mode, graph_debug)
                 except BaseException as e:  # reported in the UI thread
                     errors.append(e)
                 finally:
@@ -976,7 +991,7 @@ def run_refine(
             print("[Prompt Refiner] " + status.replace("\n", "\n[Prompt Refiner] "), flush=True)
             completed = True
             yield result, status, _bar(1.0, f"Done{stopped} - {n} tokens, {rate:.1f} tok/s")
-        except (MissingLMHeadError, models.UnknownModelSignatureError, models.ConditioningEncoderError) as exc:
+        except (lora.LoRAError, MissingLMHeadError, models.UnknownModelSignatureError, models.ConditioningEncoderError) as exc:
             # Known setup failures belong in Status, not Gradio's exception queue.
             message = "".join(warnings) + str(exc)
             print(f"[Prompt Refiner] Setup needed: {message}", flush=True)
@@ -1225,97 +1240,172 @@ def on_ui_tabs():
     encoders = list_encoders()
 
     with gr.Blocks(analytics_enabled=False) as ui:
-        gr.Markdown(
-            "Rewrite or expand prompts with your Qwen3, Qwen3-VL, Qwen2.5-VL, or Qwen3.5 4B / 9B text encoder (safetensors / GGUF). "
-            "Generate inside Forge or send the request to LM Studio on this computer."
-        )
-        # Keep prompt editing and generation controls visible; uncommon settings
-        # belong in collapsed sections below the main two-column workspace.
-        backend = gr.Radio(["Forge", "LM Studio"], value="Forge", label="Generation backend")
-        with gr.Column() as forge_controls:
-            with gr.Row():
-                encoder = gr.Dropdown(
-                    label="Text encoder (models/text_encoder)", choices=encoders,
-                    value=encoders[0] if encoders else None, scale=10,
-                )
-                refresh_btn = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
-            use_forge_encoder = gr.Checkbox(
-                label="Use active Forge encoder (experimental)",
-                value=False,
-                info="Uses the active supported Qwen encoder with Forge's model settings. Untied encoders need their original LM head.",
-            )
-        with gr.Column(visible=False) as lm_studio_controls:
-            with gr.Row():
-                lm_studio_model = gr.Dropdown(
-                    label="LM Studio model", choices=[], value="", allow_custom_value=True, scale=4,
-                    info="Refresh the list after starting the local server in LM Studio's Developer tab.",
-                )
-                lm_studio_refresh = gr.Button("Refresh models", scale=1)
-            with gr.Row():
-                lm_studio_port = gr.Number(
-                    label="LM Studio port (127.0.0.1)", value=DEFAULT_PORT, precision=0, minimum=1, maximum=65535,
-                )
-                lm_studio_token = gr.Textbox(label="LM Studio API token (if required)", type="password")
-            lm_studio_disable_reasoning = gr.Checkbox(
-                value=False, label="Disable reasoning in LM Studio",
-                info="Enable only for models that support turning reasoning off.",
-            )
-            lm_studio_status = gr.Textbox(label="LM Studio connection status", interactive=False, visible=False)
+        with gr.Row():
+            with gr.Column(scale=7, min_width=260):
+                with gr.Row(equal_height=False):
+                    preset = gr.Dropdown(label="System prompt preset", choices=preset_names, scale=5, min_width=260,
+                                         value=preset_names[0] if preset_names else None)
+                    auto = gr.Checkbox(label="Auto (match image model)", value=False, scale=2, min_width=180,
+                                       elem_classes=["pr-preset-action"])
+            max_new = gr.Slider(32, 4096, value=768, step=16, label="Max new tokens", scale=3, min_width=200)
+            seed = gr.Number(value=-1, precision=0, label="Seed (-1 = random)", scale=2, min_width=140)
+
         with gr.Row():
             with gr.Column(scale=1):
-                prompt = gr.Textbox(label="Your prompt / idea", lines=8, placeholder="a cat astronaut on mars, cinematic")
+                prompt = gr.Textbox(label="Your prompt / idea", lines=10, placeholder="a cat astronaut on mars, cinematic")
                 with gr.Row():
                     run_btn = gr.Button("Refine prompt", variant="primary", scale=4)
-                    stop_btn = gr.Button("Stop", scale=1)
-                preset = gr.Dropdown(label="System prompt preset", choices=preset_names,
-                                     value=preset_names[0] if preset_names else None)
-                auto = gr.Checkbox(label="Auto (match image model)", value=False,
-                                   info="Use the saved preset for the selected Forge checkpoint instead of the manual editor.")
-                with gr.Accordion("Automatic preset assignments", open=False):
-                    assignments = {}
-                    groups = list(FAMILY_DEFAULTS)
-                    for index in range(0, len(groups), 2):
-                        with gr.Row():
-                            for group in groups[index:index + 2]:
-                                assignments[group] = gr.Dropdown(
-                                    label=group, choices=preset_names, value=preset_for(group, presets))
-                protect_tags = gr.Checkbox(label="Protect extra-network tags", value=True,
-                                           info="Keep tags such as <lora:name:1> out of the LLM and restore them in the result.")
-                max_new = gr.Slider(32, 4096, value=768, step=16, label="Max new tokens")
+                    stop_btn = gr.Button("Stop", scale=1, min_width=80)
+                protect_tags = gr.Checkbox(label="Protect extra-network tags", value=True, container=False)
+            with gr.Column(scale=1):
+                output = gr.Textbox(label="Result", lines=10, interactive=True, show_copy_button=True)
+                with gr.Row():
+                    send_txt = gr.Button("Send to txt2img", min_width=115)
+                    send_img = gr.Button("Send to img2img", min_width=115)
+                    reuse_btn = gr.Button("Use result as input", min_width=130)
+                preserve_lora = gr.Checkbox(value=False, label="Preserve LoRA", container=False)
+
+        progress_html = gr.HTML(value="")
+        status = gr.Textbox(label="Status", interactive=False, lines=2)
+
+        with gr.Accordion("Model & LoRA", open=False) as model_panel:
+            with gr.Row():
+                backend = gr.Radio(["Forge", "LM Studio"], value="Forge", label="Generation backend", min_width=200)
+                use_forge_encoder = gr.Checkbox(label="Use active Forge encoder (experimental)", value=False)
+                keep_loaded = gr.Checkbox(value=False, label="Keep model loaded after generation (uses VRAM!)")
+            with gr.Row() as forge_controls:
+                with gr.Column(scale=5, min_width=270) as standalone_controls:
+                    with gr.Row():
+                        encoder = gr.Dropdown(
+                            label="Text encoder (models/text_encoder)", choices=encoders,
+                            value=encoders[0] if encoders else None, scale=10,
+                        )
+                        refresh_btn = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
+                with gr.Column(scale=4, min_width=240):
+                    with gr.Row():
+                        lora_file = gr.Dropdown(
+                            label="Encoder LoRA", choices=["None", *lora.discover(shared.cmd_opts, models_path)],
+                            value="None", scale=10,
+                        )
+                        refresh_lora = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
+                lora_strength = gr.Slider(-2, 2, value=1.0, step=0.05, label="LoRA strength", scale=2, min_width=180)
+            with gr.Column(visible=False) as lm_studio_controls:
+                with gr.Row():
+                    lm_studio_model = gr.Dropdown(
+                        label="LM Studio model", choices=[], value="", allow_custom_value=True, scale=4,
+                        info="Refresh the list after starting the local server in LM Studio's Developer tab.",
+                    )
+                    lm_studio_refresh = gr.Button("Refresh models", scale=1)
+                with gr.Row():
+                    lm_studio_port = gr.Number(
+                        label="LM Studio port (127.0.0.1)", value=DEFAULT_PORT, precision=0, minimum=1, maximum=65535,
+                    )
+                    lm_studio_token = gr.Textbox(label="LM Studio API token (if required)", type="password")
+                lm_studio_disable_reasoning = gr.Checkbox(
+                    value=False, label="Disable reasoning in LM Studio",
+                    info="Enable only for models that support turning reasoning off.",
+                )
+                lm_studio_status = gr.Textbox(label="LM Studio connection status", interactive=False, visible=False)
+            with gr.Row():
                 empty_think = gr.Checkbox(value=True, label="Disable thinking via chat template (switchable Qwen3 / Qwen3.5 only)",
                                           info="Dedicated Thinking-2507 checkpoints cannot disable thinking.")
-                with gr.Accordion("System prompt & presets", open=False):
-                    system_prompt = gr.Textbox(label="System prompt (instructions for the LLM)", lines=9,
-                                               value=presets[preset_names[0]] if preset_names else "")
+                free_vram = gr.Checkbox(value=True, label="Unload Forge's image models from VRAM before loading the LLM")
+            with gr.Accordion("Advanced model settings", open=False) as advanced_controls:
+                with gr.Column() as loading_options:
                     with gr.Row():
-                        preset_name = gr.Textbox(label="Preset name", scale=3, placeholder="Name for a new preset",
-                                                 value=preset_names[0] if preset_names else "",
-                                                 info="Keep this name to update the preset, or change it to save a copy.")
-                        save_btn = gr.Button("Save preset", scale=1)
-                        delete_btn = gr.Button("Delete selected preset", scale=1)
-                    preset_status = gr.Textbox(label="Preset status", value=preset_message, interactive=False, lines=2)
-
-            with gr.Column(scale=1):
-                output = gr.Textbox(label="Result", lines=14, interactive=True, show_copy_button=True)
-                with gr.Row():
-                    send_txt = gr.Button("Send to txt2img")
-                    send_img = gr.Button("Send to img2img")
-                    reuse_btn = gr.Button("Use result as input")
-                preserve_lora = gr.Checkbox(
-                    value=False, label="Preserve LoRA",
-                    info="Keep LoRA tags from the destination prompt when sending. Result tags take priority.",
+                        family = gr.Dropdown(models.FAMILIES, value="Auto", label="Model family",
+                                             info="Override Auto for renamed encoders with ambiguous architecture.", scale=1)
+                        tokenizer_override = gr.Textbox(label="Tokenizer directory (optional)", scale=3,
+                                                       placeholder="Leave empty to use matching local Forge tokenizer files")
+                    with gr.Row():
+                        device = gr.Dropdown(["auto (GPU if available)", "cuda", "cpu"], value="auto (GPU if available)", label="Device")
+                        dtype = gr.Dropdown(["auto", "bfloat16", "float16", "float32"], value="auto", label="Compute dtype")
+                        rope = gr.Dropdown(["Auto (checkpoint configuration / model profile)", "1,000,000 (Qwen3)", "5,000,000 (Qwen3-VL)", "10,000,000 (Qwen3.5)"],
+                                           value="Auto (checkpoint configuration / model profile)", label="RoPE theta")
+                    host_embeddings = gr.Checkbox(
+                        value=False, label="Keep input embeddings in system RAM",
+                        info="Saves VRAM when loading an encoder with a separate output head on CUDA.",
+                    )
+                    ram_warning = gr.Markdown(
+                        "Keeping input embeddings in RAM disables CUDA graphs and MTP "
+                        "on models with a separate output head. Turn this option off to use CUDA graphs.",
+                        visible=False,
+                    )
+                    with gr.Row():
+                        keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)",
+                                             info="For GPTQ INT4, also converts BF16/FP16 embeddings and output head to INT8 on load. This can change generated text.")
+                        compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
+                    w8a8 = gr.Checkbox(
+                        value=False, label="Use INT8 arithmetic for prompt processing (experimental)",
+                        info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
+                    )
+                decode_mode = gr.Dropdown(
+                    label="Text generation engine", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
+                    info="Auto uses CUDA graphs for compatible GPU-resident Qwen models, including active Forge encoders. MTP needs standalone Qwen3.5 draft weights and extra VRAM. Other models use Auto when MTP is selected. Transformers uses the original decoder.",
                 )
-                progress_html = gr.HTML(value="")
-                status = gr.Textbox(label="Status", interactive=False, lines=2)
-                with gr.Accordion("Model details", open=False):
-                    model_details = gr.Textbox(label="Loaded model details", interactive=False, lines=5)
-                    unload_btn = gr.Button("Unload model")
+
+                graph_debug = gr.Checkbox(
+                    label="CUDA Graph diagnostics", value=False,
+                    info="Synchronize before capture and print fallback tracebacks in the Forge console. May slow capture.",
+                )
+
+            with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:
+                gr.Markdown(
+                    "Known tied models need no extra weights. Qwen2.5-VL 7B, Qwen3.5 9B, and untied Qwen3/VL encoders need the exact "
+                    "`lm_head.weight` tensor from the original model on Hugging Face; it is stored once in "
+                    "`models/prompt_refiner/lm_heads/`. Select it explicitly unless its name matches the encoder stem or source metadata matches. "
+                    "Matching tensor dimensions alone do not establish compatibility."
+                )
+                with gr.Row():
+                    lm_choice = gr.Dropdown(label="LM head file", choices=["Auto"] + list_lm_heads(), value="Auto", scale=4)
+                    lm_refresh = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
+                gr.Markdown(
+                    "If refinement reports a missing output head: choose the standard original model below, "
+                    "click **Download lm_head**, then refine again with the downloaded file selected. "
+                    "For MOSS-Image / Qwen3.5 9B, the standard source is **Qwen/Qwen3.5-9B**. "
+                    "Enter a repository ID as `owner/model` (for example, `Qwen/Qwen3.5-9B`), "
+                    "not a web page URL or a diffusion model repository. For custom/fine-tuned encoders, "
+                    "enter the exact original checkpoint repository. Suggestions do not establish compatibility."
+                )
+                lm_source = gr.Dropdown(label="Known original model source", choices=list(KNOWN_HEAD_SOURCES),
+                                        value=next(iter(KNOWN_HEAD_SOURCES)))
+                with gr.Row():
+                    lm_repo = gr.Textbox(label="Hugging Face repo of the ORIGINAL model", placeholder="Qwen/Qwen3.5-9B", scale=4)
+                    lm_token = gr.Textbox(label="HF token (only for gated repos)", type="password", scale=2)
+                with gr.Row():
+                    lm_int8 = gr.Checkbox(value=True, label="Store as int8 (half the size)")
+                    lm_btn = gr.Button("Download lm_head")
+                lm_status = gr.HTML(value="")
+
+        with gr.Accordion("System prompt & presets", open=False):
+            system_prompt = gr.Textbox(label="System prompt (instructions for the LLM)", lines=9,
+                                       value=presets[preset_names[0]] if preset_names else "")
+            with gr.Row():
+                preset_name = gr.Textbox(label="Preset name", scale=3, placeholder="Name for a new preset",
+                                         value=preset_names[0] if preset_names else "",
+                                         info="Keep this name to update the preset, or change it to save a copy.")
+                save_btn = gr.Button("Save preset", scale=1)
+                delete_btn = gr.Button("Delete selected preset", scale=1)
+            preset_status = gr.Textbox(label="Preset status", value=preset_message, interactive=False, lines=2)
+
+            with gr.Accordion("Automatic preset assignments", open=False):
+                assignments = {}
+                groups = list(FAMILY_DEFAULTS)
+                for index in range(0, len(groups), 2):
+                    with gr.Row():
+                        for group in groups[index:index + 2]:
+                            assignments[group] = gr.Dropdown(
+                                label=group, choices=preset_names, value=preset_for(group, presets))
 
         with gr.Accordion("Sampling options", open=False):
-            gr.Markdown(
-                "Defaults follow the **Qwen3-VL 4B Instruct VL profile**, including presence penalty **1.5** to discourage repetition. "
-                "Use the natural-language system preset to preserve the idea's explicit details."
-            )
+            sampling_profiles = {
+                "Balanced (default)": SAMPLING_DEFAULTS,
+                "Qwen3-VL · broader text": dict(SAMPLING_DEFAULTS, temperature=1.0, top_p=1.0, top_k=40, presence_penalty=2.0),
+                "Qwen3 · non-thinking": dict(SAMPLING_DEFAULTS, presence_penalty=0.0),
+                "Qwen3 · thinking": dict(SAMPLING_DEFAULTS, temperature=0.6, top_p=0.95, presence_penalty=0.0),
+                "Qwen3.5 9B · thinking": dict(SAMPLING_DEFAULTS, temperature=1.0, top_p=0.95),
+                "Qwen2.5-VL · greedy": dict(SAMPLING_DEFAULTS, temperature=0.0, repetition_penalty=1.05, presence_penalty=0.0),
+            }
             with gr.Row():
                 temperature = gr.Slider(0.0, 2.0, value=SAMPLING_DEFAULTS["temperature"], step=0.05, label="Temperature (0 = greedy)")
                 top_p = gr.Slider(0.0, 1.0, value=SAMPLING_DEFAULTS["top_p"], step=0.01, label="Top-p")
@@ -1326,72 +1416,18 @@ def on_ui_tabs():
                                         info="Above 1 penalizes tokens in both the input and generated text.")
                 presence = gr.Slider(0.0, 2.0, value=SAMPLING_DEFAULTS["presence_penalty"], step=0.05, label="Presence penalty (0 = off)",
                                      info="Discourages reusing generated tokens. The input idea and system instructions are excluded.")
-                seed = gr.Number(value=-1, precision=0, label="Seed (-1 = random)")
-            sampling_reset = gr.Button("Use Qwen3-VL defaults", size="sm")
+                with gr.Column(min_width=245):
+                    with gr.Row(equal_height=False):
+                        sampling_profile = gr.Dropdown(
+                            label="Sampling preset", choices=list(sampling_profiles), value=next(iter(sampling_profiles)),
+                            min_width=160, scale=4, info="Keeps seed and thinking mode unchanged.",
+                        )
+                        apply_sampling = gr.Button("Apply", size="sm", scale=0, min_width=68,
+                                                   elem_classes=["pr-preset-action"])
 
-        with gr.Accordion("Advanced model settings", open=False):
-            with gr.Row():
-                family = gr.Dropdown(models.FAMILIES, value="Auto", label="Model family",
-                                     info="Override Auto for renamed encoders with ambiguous architecture.", scale=1)
-                tokenizer_override = gr.Textbox(label="Tokenizer directory (optional)", scale=3,
-                                               placeholder="Leave empty to use matching local Forge tokenizer files")
-            with gr.Row():
-                device = gr.Dropdown(["auto (GPU if available)", "cuda", "cpu"], value="auto (GPU if available)", label="Device")
-                dtype = gr.Dropdown(["auto", "bfloat16", "float16", "float32"], value="auto", label="Compute dtype")
-                rope = gr.Dropdown(["Auto (checkpoint configuration / model profile)", "1,000,000 (Qwen3)", "5,000,000 (Qwen3-VL)", "10,000,000 (Qwen3.5)"],
-                                   value="Auto (checkpoint configuration / model profile)", label="RoPE theta")
-            with gr.Row():
-                keep_loaded = gr.Checkbox(value=False, label="Keep model loaded after generation (uses VRAM!)")
-                free_vram = gr.Checkbox(value=True, label="Unload Forge's image models from VRAM before loading the LLM")
-            host_embeddings = gr.Checkbox(
-                value=False, label="Keep input embeddings in system RAM",
-                info="Saves VRAM when loading an encoder with a separate output head on CUDA.",
-            )
-            ram_warning = gr.Markdown(
-                "Keeping input embeddings in RAM disables CUDA graphs and MTP "
-                "on models with a separate output head. Turn this option off to use CUDA graphs.",
-                visible=False,
-            )
-            with gr.Row():
-                keep_q = gr.Checkbox(value=True, label="Keep supported quantized weights compressed (recommended)",
-                                     info="For GPTQ INT4, also converts BF16/FP16 embeddings and output head to INT8 on load. This can change generated text.")
-                compress = gr.Checkbox(value=False, label="Also compress bf16 / fp16 weights to int8 on load (reduces weight memory; may affect quality)")
-            w8a8 = gr.Checkbox(
-                value=False, label="Use INT8 arithmetic for prompt processing (experimental)",
-                info="Uses INT8 weights and activations on supported GPUs. May change the generated text.",
-            )
-            decode_mode = gr.Dropdown(
-                label="Text generation engine", value="Auto", choices=["Auto", "MTP (experimental)", "Transformers"],
-                info="Auto uses CUDA graphs for compatible GPU-resident Qwen models, including active Forge encoders. MTP needs standalone Qwen3.5 draft weights and extra VRAM. Other models use Auto when MTP is selected. Transformers uses the original decoder.",
-            )
-
-        with gr.Accordion("LM head (for untied encoders with missing output weights)", open=False) as lm_head_controls:
-            gr.Markdown(
-                "Known tied models need no extra weights. Qwen2.5-VL 7B, Qwen3.5 9B, and untied Qwen3/VL encoders need the exact "
-                "`lm_head.weight` tensor from the original model on Hugging Face; it is stored once in "
-                "`models/prompt_refiner/lm_heads/`. Select it explicitly unless its name matches the encoder stem or source metadata matches. "
-                "Matching tensor dimensions alone do not establish compatibility."
-            )
-            with gr.Row():
-                lm_choice = gr.Dropdown(label="LM head file", choices=["Auto"] + list_lm_heads(), value="Auto", scale=4)
-                lm_refresh = gr.Button("🔄", elem_classes=["tool"], scale=1, min_width=40)
-            gr.Markdown(
-                "If refinement reports a missing output head: choose the standard original model below, "
-                "click **Download lm_head**, then refine again with the downloaded file selected. "
-                "For MOSS-Image / Qwen3.5 9B, the standard source is **Qwen/Qwen3.5-9B**. "
-                "Enter a repository ID as `owner/model` (for example, `Qwen/Qwen3.5-9B`), "
-                "not a web page URL or a diffusion model repository. For custom/fine-tuned encoders, "
-                "enter the exact original checkpoint repository. Suggestions do not establish compatibility."
-            )
-            lm_source = gr.Dropdown(label="Known original model source", choices=list(KNOWN_HEAD_SOURCES),
-                                    value=next(iter(KNOWN_HEAD_SOURCES)))
-            with gr.Row():
-                lm_repo = gr.Textbox(label="Hugging Face repo of the ORIGINAL model", placeholder="Qwen/Qwen3.5-9B", scale=4)
-                lm_token = gr.Textbox(label="HF token (only for gated repos)", type="password", scale=2)
-            with gr.Row():
-                lm_int8 = gr.Checkbox(value=True, label="Store as int8 (half the size)")
-                lm_btn = gr.Button("Download lm_head")
-            lm_status = gr.HTML(value="")
+        with gr.Accordion("Model details", open=False):
+            model_details = gr.Textbox(label="Loaded model details", interactive=False, lines=5)
+            unload_btn = gr.Button("Unload model")
 
         # Persist only explicitly listed controls. Prompt/result text, unsaved
         # instructions, preset-name drafts, download tokens, and status are excluded.
@@ -1407,6 +1443,7 @@ def on_ui_tabs():
             "family": family, "tokenizer_directory": tokenizer_override,
             "device": device, "dtype": dtype, "rope": rope,
             "keep_loaded": keep_loaded, "free_vram": free_vram,
+            "encoder_lora": lora_file, "lora_strength": lora_strength, "graph_debug": graph_debug,
             "host_embeddings": host_embeddings, "qwen35_decoder": decode_mode,
             "keep_quantized": keep_q, "compress": compress, "w8a8_prefill": w8a8,
             "lm_head": lm_choice, "lm_head_int8": lm_int8, "lm_head_repo": lm_repo,
@@ -1424,13 +1461,54 @@ def on_ui_tabs():
         settings = SettingsStore(SETTINGS_FILE, {key: control.value for key, control in controls.items()}, choices, ranges)
         for key, control in controls.items():
             control.value = settings.values[key]
+
+        def _refresh_loras(current):
+            """Refresh the adapter list and reset a missing selection."""
+            names = ["None", *lora.discover(shared.cmd_opts, models_path)]
+            with settings.lock:
+                settings.choices["encoder_lora"] = names
+            return gr.update(choices=names, value=current if current in names else "None")
+
+        refresh_lora.click(_refresh_loras, inputs=[lora_file], outputs=[lora_file])
         ram_warning.visible = bool(host_embeddings.value)
         host_embeddings.change(lambda enabled: gr.update(visible=enabled), inputs=[host_embeddings],
                                outputs=[ram_warning], queue=False, show_progress="hidden")
+
+        def _model_label(selected, active, name, remote, adapter, strength):
+            """Summarize the current model and effective adapter even when settings are closed."""
+            if selected == "LM Studio":
+                return f"Model · LM Studio · {remote or 'Select a model'}"
+            source = "Active encoder" if active else (Path(name).stem if name else "Select an encoder")
+            label = f"Model & LoRA · Forge · {source}"
+            if adapter and adapter != "None" and strength:
+                label += f" · LoRA {Path(adapter).stem} × {strength:g}"
+            return label
+
+        summary_inputs = [backend, use_forge_encoder, encoder, lm_studio_model, lora_file, lora_strength]
+        model_panel.label = _model_label(*(control.value for control in summary_inputs))
+        model_panel.open = (not lm_studio_model.value if backend.value == "LM Studio"
+                            else not encoder.value and not use_forge_encoder.value)
+
+        def _update_model_label(*values):
+            """Keep the collapsed heading in sync without changing the open state."""
+            return gr.update(label=_model_label(*values))
+
+        for control in summary_inputs:
+            control.change(_update_model_label, inputs=summary_inputs, outputs=[model_panel],
+                           queue=False, show_progress="hidden")
+
+        forge_only = [forge_controls, use_forge_encoder, empty_think, presence, seed, lm_head_controls, advanced_controls]
         forge_visible = backend.value == "Forge"
-        for control in (forge_controls, empty_think, presence, seed, lm_head_controls):
+        for control in forge_only:
             control.visible = forge_visible
         lm_studio_controls.visible = not forge_visible
+        standalone_only = [standalone_controls, keep_loaded, loading_options]
+        for control in standalone_only:
+            control.visible = forge_visible and not use_forge_encoder.value
+        free_vram.visible = not forge_visible or not use_forge_encoder.value
+        preset.interactive = not auto.value
+        auto.change(lambda enabled: gr.update(interactive=not enabled), inputs=[auto], outputs=[preset],
+                    queue=False, show_progress="hidden")
         system_prompt.value = presets.get(preset.value, "")
         preset_name.value = preset.value or ""
         lm_source.value = next((name for name, repo in KNOWN_HEAD_SOURCES.items() if repo == lm_repo.value), next(iter(KNOWN_HEAD_SOURCES)))
@@ -1449,9 +1527,13 @@ def on_ui_tabs():
             control.change(_remember(key), inputs=[control], outputs=[settings_status], show_progress="hidden")
 
         # ---- events ----
-        sampling_reset.click(
-            lambda: tuple(SAMPLING_DEFAULTS.values()),
-            inputs=[], outputs=[controls[key] for key in SAMPLING_DEFAULTS],
+        def _apply_sampling(profile):
+            """Apply the six sampling values without changing the model, seed or thinking mode."""
+            return tuple(sampling_profiles[profile][key] for key in SAMPLING_DEFAULTS)
+
+        apply_sampling.click(
+            _apply_sampling,
+            inputs=[sampling_profile], outputs=[controls[key] for key in SAMPLING_DEFAULTS],
             show_progress="hidden",
         )
         def _refresh(current):
@@ -1478,16 +1560,19 @@ def on_ui_tabs():
 
         refresh_btn.click(_refresh, inputs=[encoder], outputs=[encoder])
 
-        def _switch_backend(selected):
-            """Show controls for the selected generation backend."""
-            forge_visible = selected == "Forge"
-            return (gr.update(visible=forge_visible),) * 5 + (gr.update(visible=not forge_visible),)
+        def _switch_backend(selected, active):
+            """Show only the connection and loading controls used by this model source."""
+            forge = selected == "Forge"
+            return ([gr.update(visible=forge) for _ in forge_only]
+                    + [gr.update(visible=forge and not active) for _ in standalone_only]
+                    + [gr.update(visible=not forge), gr.update(visible=not forge or not active)])
 
-        backend.change(
-            _switch_backend, inputs=[backend],
-            outputs=[forge_controls, empty_think, presence, seed, lm_head_controls, lm_studio_controls],
-            show_progress="hidden",
-        )
+        for control in (backend, use_forge_encoder):
+            control.change(
+                _switch_backend, inputs=[backend, use_forge_encoder],
+                outputs=[*forge_only, *standalone_only, lm_studio_controls, free_vram],
+                queue=False, show_progress="hidden",
+            )
 
         def _refresh_lm_studio(port, token, current):
             """Fetch model keys while preserving a saved or manually entered choice."""
@@ -1578,7 +1663,7 @@ def on_ui_tabs():
                     encoder, prompt, system_prompt, temperature, top_p, top_k, min_p, rep_penalty,
                     max_new, seed, device, dtype, rope, keep_loaded, free_vram, *assignments.values(), empty_think,
                     keep_q, compress, lm_choice, family, tokenizer_override, presence, w8a8,
-                    use_forge_encoder, host_embeddings, decode_mode],
+                    use_forge_encoder, host_embeddings, decode_mode, lora_file, lora_strength, graph_debug],
             outputs=[output, status, progress_html, model_details],
             show_progress="hidden",
         )

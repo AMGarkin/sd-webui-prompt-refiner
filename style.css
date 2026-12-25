@@ -1,0 +1,12 @@
+/* Align each action with the field below its label and optional help text. */
+.gradio-button.pr-preset-action,
+.block.gradio-checkbox.pr-preset-action {
+    align-self: flex-end;
+    min-height: 2.4rem;
+}
+
+.block.gradio-checkbox.pr-preset-action {
+    display: flex;
+    align-items: center;
+    margin: 0;
+}

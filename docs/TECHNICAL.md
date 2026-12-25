@@ -126,14 +126,13 @@ directives in the input idea for both Forge and LM Studio. Disable this option
 to pass literal text in this format to the language model. Tag-only input
 returns unchanged without running inference.
 
-The prompt and result are side by side, with refinement controls below the prompt
-and transfer buttons below the result. Preset selection, **Max new tokens**, and
-**Disable thinking via chat template** are available beside the prompt; disabling
-thinking is checked by default for switchable Qwen3 models. Expand **System prompt
-& presets** to edit instructions or manage presets. **Sampling options** and
-**Advanced model settings** are collapsed by default. The short status appears
-below the result; expand **Model details** for tokenizer, quantization, device,
-and memory diagnostics or to unload the model manually.
+Preset selection, automatic matching, the token limit and the Forge seed sit
+above the prompt and result. Refinement and transfer buttons sit below their
+respective editors. **Model & LoRA** shows the selected model and active adapter
+in its heading. Expand it to change backends, configure the encoder, disable
+thinking or access **Advanced model settings** and **LM head**. **System prompt
+& presets** contains the editor and automatic assignments. **Model details**
+reports the last run and lets you unload the model.
 
 Selections and options are saved automatically on change to `settings.json` in
 the extension folder and restored after a page reload or Forge restart. These
@@ -152,7 +151,9 @@ The model is unloaded after each run by default. **Keep model loaded** avoids
 reloading at the cost of occupied memory. The standalone loader prepares the
 tokenizer alongside the weights and retains one CPU tokenizer across automatic
 model unloads. A change to its directory, file sizes or timestamps, family or
-vocabulary size invalidates the cache. **Unload model** manually releases both.
+vocabulary size invalidates the cache. **Unload model** releases the model,
+its adapter and the cached tokenizer.
+A rejected LoRA selection leaves the standalone model loaded when requested.
 After a loading or generation error, the refiner always unloads, including when
 **Keep model loaded** is enabled. It stops and joins any active generation worker,
 releases input/model references, and clears failed traceback frames before garbage
@@ -178,8 +179,9 @@ refinement, completion/stopping, and failures; prompt text is not logged.
 
 See the [README sampling table](../README.md#sampling-recommendations) for profiles.
 New installations use the Qwen3-VL 4B Instruct VL model-card values, including
-presence penalty 1.5, with min-p disabled. Existing settings are preserved; the reset
-button changes only the six sampling controls, whose change handlers persist them.
+presence penalty 1.5, with min-p disabled. Select a sampling preset and
+click **Apply** to update the six sampling controls. Their change handlers save
+the values. The seed and thinking mode remain unchanged.
 Model selection does not import a generation config or apply another profile.
 
 The presence control is implemented as an additive Transformers logits processor
@@ -287,7 +289,15 @@ Qwen3.5 decoder preference and applies it to standalone and active Forge encoder
   For large row-scaled INT8 output heads, proposals use a shared view of the
   first 65,536 vocabulary rows. The target still samples from the full vocabulary.
   Text using many higher token IDs can see fewer accepted drafts.
-  Without matching weights the decoder uses Auto.
+  If draft weights are missing or MTP preparation fails, the decoder tries Auto.
+- Encoder LoRA uses a separate low-rank update on each matched projection.
+  The fused DeltaNet kernel reads its two gate weights directly, so the graph
+  stores temporary merged copies for adapted dense gates. On capture the
+  decoder compares logits against ordinary decoding with the same adapter,
+  including both MTP positions, with a relative L2 error limit of 3%.
+  The standalone model retains at most one adapted view. Its cache key includes
+  the file path, size, modification time, file identifier, strength, device and
+  compute dtype. The original model and its graph remain separate.
 - Active Forge encoders prefill through Forge. A request-local view borrows
   resident weights under the Forge queue lock. It can reuse row-scaled INT8,
   ConvRot, FP8 and compatible GGUF projections. Dynamic patches, forward hooks

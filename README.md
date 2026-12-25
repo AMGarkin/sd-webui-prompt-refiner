@@ -18,7 +18,7 @@ packages; it does not install or upgrade them.
 1. Place a supported `.safetensors` or `.gguf` text encoder in
    `<forge>/models/text_encoder/`. Subfolders, `models/text_encoders/`, and Forge's
    extra text encoder directory are also searched. Refresh the list after adding files.
-2. Open **Prompt Refiner** and select the encoder. Leave **Model family** on **Auto**
+2. Open **Prompt Refiner**, expand **Model & LoRA** below the workspace and select the encoder. Leave **Model family** on **Auto**
    and the tokenizer directory empty unless setup requires an override.
 3. Enter your idea, choose a system prompt preset, and click **Refine prompt**.
 4. Review the result, then click **Send to txt2img** or **Send to img2img**.
@@ -28,7 +28,7 @@ packages; it does not install or upgrade them.
 
 **Auto (match image model)** is optional and off by default. It checks the
 selected Forge image checkpoint each time you refine, even when using LM Studio.
-Open **Automatic preset assignments** to choose a saved preset for each family.
+Open **System prompt & presets > Automatic preset assignments** to choose a saved preset for each family.
 By default, Anima uses Danbooru tags, SD 1.5 and SDXL use comma-separated
 keywords, and FLUX, Krea, Qwen-Image, Z-Image and other models use natural
 language. Status shows the resolved family and preset. Turn Auto off to use
@@ -45,6 +45,11 @@ an existing name; change the name to save a copy. Presets can also be deleted,
 and one backup of the previous version is kept.
 The built-in **Translate to English** preset translates image and video prompts
 without expanding the scene. Saved presets take precedence over the built-in list.
+
+The **Model & LoRA** heading shows the selected encoder and any active adapter
+with its strength. Expand it to switch backends, change the encoder or open
+**Advanced model settings** and **LM head**. **Model details** shows the last
+run and lets you unload the model.
 
 Your model, preset selection, and options are remembered after restarting Forge.
 Your idea and generated result are not saved. **Disable thinking via chat template**
@@ -110,6 +115,38 @@ Forge offloads part of the encoder to system RAM. For a speed comparison, start
 with **Max new tokens** set to 128 and use the same prompt,
 preset, and seed in both modes. **Status** reports tokens per second and
 **Model details** shows peak PyTorch CUDA allocation for the process.
+
+### Encoder LoRA and CUDA Graph diagnostics
+
+Both standalone and active Forge encoders support one **Encoder LoRA** from
+Forge's LoRA folders. Set its strength (−2 to 2, default 1). Refresh after
+adding files. Choose **None** or strength 0 to disable it. The selection persists.
+Use a safetensors adapter trained for the active Qwen text model. This control
+is independent of prompt tags and **Preserve LoRA**.
+
+Supported targets are linear attention and MLP projections under
+`layers.N.{self_attn,linear_attn,mlp}` with PEFT A/B or down/up pairs.
+Updates use strength × alpha / rank, with rank as the default for missing
+per-layer alpha. For PEFT adapters with alpha only in a separate config,
+include alpha / rank in the strength. Check **Loaded model details** for
+applied and skipped counts. No matching projections or incompatible dimensions
+stop refinement.
+
+**Auto** can use CUDA graphs with LoRA. **MTP (experimental)** also works with
+compatible standalone Qwen3.5 checkpoints. On first capture, Prompt Refiner checks
+the graph against ordinary decoding with the same adapter, including both MTP
+steps. If MTP fails, it tries a single-token graph before falling back to
+Transformers. Check **Loaded model details** for the decoder actually used.
+
+With **Keep model loaded** enabled, the standalone model caches one adapted
+decoder separately from its original weights and graph. Changing the adapter,
+its strength or the file on disk rebuilds the adapted decoder. Disabling LoRA
+releases it on the next refinement. Both graphs can occupy VRAM while LoRA is
+active. Shared Forge graphs last only for the current refinement.
+
+Enable **CUDA Graph diagnostics** to retry previously failed graph preparation,
+synchronize the GPU before capture and print fallback tracebacks in the Forge
+console. This can slow capture. It does not override graph eligibility checks.
 
 ## Supported encoders
 
@@ -231,10 +268,11 @@ penalties still apply. Keep **Seed -1** for variation, or use a fixed seed when
 comparing settings. **Disable thinking** remains checked by default. Thinking
 profiles need that checkbox cleared and may need a higher **Max new tokens** limit.
 
-Existing saved values remain in effect. Open **Sampling options** and click
-**Use Qwen3-VL defaults** to apply and save the six default sampling values; this
-keeps your seed and other options. Profiles are set manually: selecting an encoder
-does not replace your choices or automatically import a `generation_config.json`.
+In **Sampling options**, choose a **Sampling preset** and click **Apply** to
+set and save the six sliders. **Balanced (default)** restores the shared defaults
+for Qwen3-VL and Qwen3.5 9B with thinking disabled. The other presets follow
+the table above. Applying a preset leaves your seed and thinking mode unchanged.
+Selecting an encoder preserves your saved values.
 
 ## What to expect
 
@@ -293,6 +331,9 @@ Keep shared text encoders in Forge's model directories if you still use them for
 image generation. No separate service or Python package uninstall is needed.
 
 ## Credits
+
+The encoder LoRA controls were inspired by
+[hirorohi03's shared-encoder LoRA implementation](https://github.com/hirorohi03/sd-webui-prompt-refiner/commit/9dc93d1aa6ee4b9c532b681a4ac023beb458325c).
 
 Input embedding offloading and the LM head download fallback were adapted from
 Eddie's fork (`eduardoabreu81`). [Embedding offload commit](https://github.com/eduardoabreu81/sd-webui-prompt-refiner/commit/b6fb4ddc5fb73bc90d10f110303bbbf934bda9ce) ·
